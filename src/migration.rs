@@ -30,6 +30,16 @@
 //!   target process is confirmed not running, so resuming or restoring the
 //!   source cannot create a second writer.
 //!
+//! Stage-2 drain commands follow the same dedupe rule: a duplicate
+//! `DrainSource` (re-emitted on [`Stage2Event::Tick`] when the first delivery
+//! was lost) is acknowledged without restarting the drain or resetting its
+//! timer, so the timeout is measured from the first delivery that landed.
+//! `RestoreSourceTargets` cancels any in-progress drain: the source resumes
+//! accepting new connections and its drain timer is cancelled. The executor
+//! never stops the source on drain-timer expiry by itself; expiry is only
+//! reported as [`Stage2Event::DrainTimeout`] and the planner decides whether
+//! `StopSource` follows, so a stale timer cannot stop a restored source.
+//!
 //! # Invariants (stage 1)
 //!
 //! - `StartTarget` is emitted only after the source is fenced, the final
@@ -423,10 +433,13 @@ pub enum Stage2Command {
     /// Point Service/Ingress targets at the target Pod.
     SwitchTargets,
     /// Point Service/Ingress targets back at the source Pod (rollback while
-    /// the source process is still up).
+    /// the source process is still up). Cancels any in-progress drain: the
+    /// source resumes accepting new connections and its drain timer is
+    /// cancelled, so no later timer expiry may stop the restored source.
     RestoreSourceTargets,
     /// Stop accepting new connections on the source; report `SourceDrained`
-    /// or `DrainTimeout` (after `timeout_ms`) back.
+    /// or `DrainTimeout` (after `timeout_ms`) back. Idempotent: a duplicate
+    /// delivery is deduped by step and must not reset the drain timer.
     DrainSource { timeout_ms: u64 },
     /// Stop the source Pod (drained, timed out, or already failed).
     StopSource,
@@ -552,12 +565,24 @@ impl Stage2Migration {
             (S::DrainingSource, E::TargetFailed) => {
                 // The source process is still up (StopSource not yet
                 // issued), so targets can move back to it.
+                // RestoreSourceTargets also cancels the in-progress drain
+                // (module docs): the source accepts new connections again
+                // and its drain timer is cancelled, so a stale
+                // DrainTimeout afterwards is ignored below and can never
+                // stop the restored fallback.
                 let mut cmds = self.abort(AbortReason::TargetFailed);
                 cmds.push(C::RestoreSourceTargets);
                 cmds
             }
-            // Tick during drain: the executor owns the drain timer, and
-            // re-emitting DrainSource could reset it, so do nothing.
+            (S::DrainingSource, E::Tick) => {
+                // Re-emit so a lost DrainSource delivery cannot stall the
+                // migration with targets already switched. The executor
+                // dedupes duplicates by step without resetting its drain
+                // timer (see module docs), so this cannot extend the drain.
+                vec![C::DrainSource {
+                    timeout_ms: self.config.drain_timeout_ms,
+                }]
+            }
             _ => Vec::new(),
         }
     }
@@ -1249,16 +1274,57 @@ mod tests {
     }
 
     #[test]
+    fn stage2_tick_during_drain_reemits_drain_source() {
+        let mut m = Stage2Migration::start(Stage2Config::new(5_000)).0;
+        m.handle(Stage2Event::TargetReady);
+        assert_eq!(
+            m.handle(Stage2Event::TargetsSwitched),
+            vec![Stage2Command::DrainSource { timeout_ms: 5_000 }]
+        );
+        // If that DrainSource delivery was lost, Tick must re-emit it (the
+        // executor dedupes duplicates without resetting its timer);
+        // otherwise no SourceDrained/DrainTimeout would ever arrive and the
+        // planner would stall non-terminal with targets already switched.
+        for _ in 0..3 {
+            assert_eq!(
+                m.handle(Stage2Event::Tick),
+                vec![Stage2Command::DrainSource { timeout_ms: 5_000 }]
+            );
+            assert_eq!(m.state(), Stage2State::DrainingSource);
+        }
+        // The drain still completes normally after retransmissions.
+        assert_eq!(
+            m.handle(Stage2Event::SourceDrained),
+            vec![Stage2Command::StopSource]
+        );
+        assert!(m.handle(Stage2Event::Tick).is_empty());
+    }
+
+    #[test]
     fn stage2_target_failure_during_drain_restores_source_targets() {
         let mut m = Stage2Migration::start(Stage2Config::default()).0;
         m.handle(Stage2Event::TargetReady);
         m.handle(Stage2Event::TargetsSwitched);
         // Source process is still up (not yet stopped), so targets move back.
+        // RestoreSourceTargets cancels the in-progress drain (executor
+        // contract): the source accepts new connections again and its drain
+        // timer is cancelled.
         assert_eq!(
             m.handle(Stage2Event::TargetFailed),
             vec![Stage2Command::RestoreSourceTargets]
         );
         assert!(m.is_terminal());
+        // A stale drain outcome from before the restore must never stop the
+        // now-serving source.
+        assert!(m.handle(Stage2Event::DrainTimeout).is_empty());
+        assert!(m.handle(Stage2Event::SourceDrained).is_empty());
+        assert!(m.handle(Stage2Event::Tick).is_empty());
+        assert_eq!(
+            m.state(),
+            Stage2State::Aborted {
+                reason: AbortReason::TargetFailed
+            }
+        );
     }
 
     #[test]
