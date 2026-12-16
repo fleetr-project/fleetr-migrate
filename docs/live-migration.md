@@ -39,6 +39,14 @@ Executor contract (the safety argument depends on it):
    resuming/restoring the source cannot create a second writer.
 5. Acknowledgements may be duplicated, delayed, or arrive after the planner
    moved on; the planner ignores stale ones (pre-copy acks are round-tagged).
+6. Stage-2 drain: a duplicate `DrainSource` (re-emitted on `Tick` when the
+   first delivery was lost) is deduped by step and must not restart the
+   drain or reset its timer; the timeout runs from the first delivery that
+   landed. `RestoreSourceTargets` cancels any in-progress drain: the source
+   resumes accepting new connections and its drain timer is cancelled. The
+   executor never stops the source on drain-timer expiry by itself; expiry
+   is only reported as `DrainTimeout` and the planner decides whether
+   `StopSource` follows, so a stale timer cannot stop a restored source.
 
 ## Stage 1 state machine
 
@@ -147,8 +155,14 @@ plus drain.
 | `Done` / `Aborted` | terminal; all events ignored |
 
 The executor owns the drain timer and reports `DrainTimeout`; `Tick`
-re-emits `StartTarget` / `SwitchTargets` but deliberately not `DrainSource`,
-which could reset that timer. Readiness is the same probe signal the
+re-emits the outstanding command in every non-terminal state, including
+`DrainSource` during drain, so a lost `DrainSource` delivery cannot stall
+the move with targets already switched — duplicates are deduped by step
+without resetting the timer (executor contract item 6). If the target fails
+during drain, `RestoreSourceTargets` moves targets back and cancels the
+drain: the source accepts new connections again, its timer is cancelled,
+and a stale `DrainTimeout` afterwards is ignored by the planner and must
+never stop the restored source. Readiness is the same probe signal the
 controller already uses for `dependsOn` (child issue wires it). Drain means:
 no new connections to the source, existing ones finish or are cut at the
 timeout — `forced_drain` records which happened so callers can measure it.
