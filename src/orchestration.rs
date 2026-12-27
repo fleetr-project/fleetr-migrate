@@ -450,10 +450,28 @@ impl MigrationOrchestration {
             // handled by the controller, not by migration rollback.)
             (
                 S::RollingBack {
+                    stopping_target: true,
+                    ..
+                },
+                E::SourceFailed,
+            ) => {
+                // The source died while the target was stopping, so
+                // there is nothing to resume. Record it; the stop
+                // acknowledgement below aborts and retains the target
+                // copy, which may hold the only remaining state.
+                self.source_failed = true;
+                Vec::new()
+            }
+            (
+                S::RollingBack {
                     reason,
                     stopping_target: true,
                 },
-                E::TargetStopped,
+                // `TargetFailed` is documented as confirmed not
+                // running, so it acknowledges the stop just like
+                // `TargetStopped`; otherwise rollback would stall
+                // until a Tick re-emits `StopTarget`.
+                E::TargetStopped | E::TargetFailed,
             ) => {
                 if self.source_failed {
                     return self.abort(A::SourceFailed);
@@ -743,6 +761,56 @@ mod tests {
         // Duplicate ack of the finished stage is ignored too.
         assert_eq!(m.handle(E::VolumePreCopied), Vec::<C>::new());
         assert_eq!(m.state(), S::Checkpointing);
+    }
+
+    #[test]
+    fn source_failure_during_rollback_stop_wait_retains_copy() {
+        // Rollback is waiting for the target to stop when the source
+        // dies: no ResumeSource may be sent to the dead source, and
+        // the target copy must be retained (no DiscardTarget).
+        let mut m = drive_to(S::WaitingTargetReady);
+        assert_eq!(m.handle(E::StageFailed), vec![C::StopTarget]);
+        assert_eq!(m.handle(E::SourceFailed), Vec::<C>::new());
+        // Tick still re-emits the outstanding stop while waiting.
+        assert_eq!(m.handle(E::Tick), vec![C::StopTarget]);
+        assert_eq!(m.handle(E::TargetStopped), Vec::<C>::new());
+        assert_eq!(
+            m.state(),
+            S::Aborted {
+                reason: A::SourceFailed
+            }
+        );
+
+        // Same, but the stop is acknowledged by TargetFailed.
+        let mut m = drive_to(S::WaitingTargetReady);
+        m.handle(E::StageFailed);
+        m.handle(E::SourceFailed);
+        assert_eq!(m.handle(E::TargetFailed), Vec::<C>::new());
+        assert_eq!(
+            m.state(),
+            S::Aborted {
+                reason: A::SourceFailed
+            }
+        );
+    }
+
+    #[test]
+    fn target_failure_during_rollback_stop_wait_resumes_source() {
+        // TargetFailed means confirmed not running, so it completes
+        // the rollback stop wait without needing a Tick re-emit.
+        let mut m = drive_to(S::WaitingTargetReady);
+        assert_eq!(m.handle(E::StageFailed), vec![C::StopTarget]);
+        assert_eq!(
+            m.handle(E::TargetFailed),
+            vec![C::DiscardTarget, C::ResumeSource]
+        );
+        assert_eq!(m.handle(E::SourceResumed), Vec::<C>::new());
+        assert_eq!(
+            m.state(),
+            S::Aborted {
+                reason: A::StageFailed
+            }
+        );
     }
 
     #[test]
