@@ -208,3 +208,45 @@ children are listed for the planner to file in their repos.
    deterministic simulator with node failure and partition injection at
    every state (the failure table above as executable scenarios). Depends
    on: this issue.
+
+## Checkpoint/restore orchestration (fleetr-migrate#3)
+
+`src/orchestration.rs` composes the stages into one checkpoint/restore
+move, as a sans-IO state machine (`MigrationOrchestration`) in the same
+executor contract as the planners above:
+
+1. **Precheck** (before any command): source and target must share arch
+   and page size, and the target must offer every CPU feature the source
+   may have used. A mismatch is rejected with a named error
+   (`PrecheckError`) and the source is untouched. Cross-arch migration
+   is out of scope.
+2. **Volume pre-copy** while the source keeps serving.
+3. **Checkpoint** the source (CRIU, fleetr-runtime#40). The source stops
+   serving here: downtime is bounded by checkpoint + transfer + restore
+   + readiness + endpoint switch, and pre-copy keeps the transfer part
+   small. This is the documented downtime bound; unlike stage 2 there
+   is no zero-downtime claim for a checkpointed process.
+4. **Transfer** the checkpoint image, **restore** on the target, wait
+   for **readiness**.
+5. **Switch endpoints** — only after the target is Ready — then **tear
+   down** the source. The endpoint-switch acknowledgement is cutover,
+   the point of no return.
+
+Rollback: any stage failure or abort before cutover returns service to
+the source. Before checkpointing that is just discarding the target
+copy; after checkpointing but before restore, the source resumes
+directly; once restore has started, the target is stopped and confirmed
+not running before the source resumes, so there are never two writers.
+After cutover there is no rollback: a teardown failure retries teardown.
+A source failure before the checkpoint reaches the target aborts and
+retains the target copy for recovery; after transfer it only removes
+the rollback option, and a later target failure then aborts with the
+checkpoint retained and no resume sent to the dead source.
+
+Not yet wired: the integration repo does not depend on this crate yet,
+so controller/executor wiring (driving these commands against real
+Nodes) is left to the live-migration E2E work (fleetr#149), which
+depends on this orchestration. Hypothesis: the command/event shapes
+above are sufficient for that wiring; verify by driving a real
+checkpoint/restore between two Nodes in fleetr#149 and recording where
+the shapes had to change.
