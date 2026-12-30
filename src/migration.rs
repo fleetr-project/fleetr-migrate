@@ -449,10 +449,57 @@ pub struct Stage2Config {
 }
 
 impl Stage2Config {
+    /// Floor for a drain timeout derived by
+    /// [`Stage2Config::from_measurements`]: even very short-lived
+    /// connections get this long to notice the target switch and close.
+    pub const MIN_DERIVED_DRAIN_TIMEOUT_MS: u64 = 1_000;
+
+    /// Cap for a drain timeout derived by
+    /// [`Stage2Config::from_measurements`]: past this, holding the source
+    /// for a few long-lived connections costs more than force-draining
+    /// them.
+    pub const MAX_DERIVED_DRAIN_TIMEOUT_MS: u64 = 300_000;
+
     /// How long the source may drain existing connections after targets
     /// switch before it is stopped anyway.
     pub fn new(drain_timeout_ms: u64) -> Self {
         Self { drain_timeout_ms }
+    }
+
+    /// Derive the drain budget from measured Service/Ingress connection
+    /// lifetimes (milliseconds) instead of the fixed default.
+    ///
+    /// Rule: empty input yields the default (30_000 ms). Otherwise take
+    /// the nearest-rank 95th percentile of the lifetimes, multiply by 5/4
+    /// rounding up (headroom for the tail above the percentile), and
+    /// clamp into
+    /// [`Stage2Config::MIN_DERIVED_DRAIN_TIMEOUT_MS`]..=[`Stage2Config::MAX_DERIVED_DRAIN_TIMEOUT_MS`].
+    /// The input slice is not mutated; the percentile is taken from a
+    /// sorted copy. Arithmetic is widened to `u128`, so a lifetime near
+    /// `u64::MAX` clamps to the cap instead of overflowing.
+    ///
+    /// Hypothesis (RULES.md #7): the 95th percentile, the 5/4 headroom,
+    /// and the 1 s / 300 s clamps are unmeasured choices. Verify by
+    /// comparing the forced-drain rate in the migration E2E against the
+    /// measured lifetimes fed in here: if forced drains stay common at
+    /// the derived budget, the percentile or headroom is too small; if
+    /// drains always finish far inside it, they are too large.
+    pub fn from_measurements(lifetimes_ms: &[u64]) -> Self {
+        if lifetimes_ms.is_empty() {
+            return Self::default();
+        }
+        let mut sorted = lifetimes_ms.to_vec();
+        sorted.sort_unstable();
+        // Nearest-rank 95th percentile: rank ceil(19n/20) = n - n/20
+        // (1-based), which avoids overflow for any slice length.
+        let rank = sorted.len() - sorted.len() / 20;
+        let p95 = sorted[rank - 1] as u128;
+        let scaled = (p95 * 5).div_ceil(4);
+        let clamped = scaled.clamp(
+            Self::MIN_DERIVED_DRAIN_TIMEOUT_MS as u128,
+            Self::MAX_DERIVED_DRAIN_TIMEOUT_MS as u128,
+        );
+        Self::new(clamped as u64)
     }
 
     pub fn drain_timeout_ms(&self) -> u64 {
@@ -462,8 +509,9 @@ impl Stage2Config {
 
 impl Default for Stage2Config {
     fn default() -> Self {
-        // shortcut: fixed 30 s drain budget; revisit once Service/Ingress
-        // connection lifetimes are measured.
+        // shortcut: fixed 30 s drain budget until a real executor
+        // measures Service/Ingress connection lifetimes and feeds them
+        // to Stage2Config::from_measurements.
         Self::new(30_000)
     }
 }
@@ -1422,6 +1470,96 @@ mod tests {
         // The workload really exercises multiple pre-copy rounds, not just
         // an immediate cutover.
         assert!(max_round >= 3, "max pre-copy round seen: {max_round}");
+    }
+
+    #[test]
+    fn stage2_from_measurements_empty_yields_default() {
+        assert_eq!(
+            Stage2Config::from_measurements(&[]).drain_timeout_ms(),
+            30_000
+        );
+        assert_eq!(
+            Stage2Config::from_measurements(&[]),
+            Stage2Config::default()
+        );
+    }
+
+    #[test]
+    fn stage2_from_measurements_single_sample_scales_by_five_quarters() {
+        assert_eq!(
+            Stage2Config::from_measurements(&[8_000]).drain_timeout_ms(),
+            10_000
+        );
+    }
+
+    #[test]
+    fn stage2_from_measurements_uses_p95_not_mean_or_max() {
+        // 20 samples, unsorted: eighteen 1_000s, one 16_000, one 100_000.
+        // Nearest-rank p95 is the 19th value (16_000) -> 20_000. A
+        // mean-based rule would give ceil(6_700 * 5/4) = 8_375 and a
+        // max-based rule 125_000, so both mutants fail here.
+        let mut lifetimes = vec![100_000, 16_000];
+        lifetimes.extend([1_000; 18]);
+        assert_eq!(
+            Stage2Config::from_measurements(&lifetimes).drain_timeout_ms(),
+            20_000
+        );
+        // 100 samples in descending order: p95 is 95_000 -> 118_750.
+        // Mean (50_500) and max (100_000) rules give different results.
+        let lifetimes: Vec<u64> = (1..=100).rev().map(|n| n * 1_000).collect();
+        assert_eq!(
+            Stage2Config::from_measurements(&lifetimes).drain_timeout_ms(),
+            118_750
+        );
+    }
+
+    #[test]
+    fn stage2_from_measurements_rounds_up() {
+        // 8_001 * 5/4 = 10_001.25, rounded up (not floored to 10_001).
+        assert_eq!(
+            Stage2Config::from_measurements(&[8_001]).drain_timeout_ms(),
+            10_002
+        );
+    }
+
+    #[test]
+    fn stage2_from_measurements_clamps_both_ends() {
+        // 100 * 5/4 = 125, below the 1_000 floor.
+        assert_eq!(
+            Stage2Config::from_measurements(&[100]).drain_timeout_ms(),
+            1_000
+        );
+        // Exactly at the floor stays.
+        assert_eq!(
+            Stage2Config::from_measurements(&[800]).drain_timeout_ms(),
+            1_000
+        );
+        // 1_000_000 * 5/4 = 1_250_000, above the 300_000 cap.
+        assert_eq!(
+            Stage2Config::from_measurements(&[1_000_000]).drain_timeout_ms(),
+            300_000
+        );
+        // Exactly at the cap stays.
+        assert_eq!(
+            Stage2Config::from_measurements(&[240_000]).drain_timeout_ms(),
+            300_000
+        );
+    }
+
+    #[test]
+    fn stage2_from_measurements_overflow_clamps_instead_of_wrapping() {
+        assert_eq!(
+            Stage2Config::from_measurements(&[u64::MAX]).drain_timeout_ms(),
+            300_000
+        );
+    }
+
+    #[test]
+    fn stage2_from_measurements_does_not_mutate_input() {
+        let lifetimes = vec![100_000, 1_000, 16_000, 500, 42_000];
+        let before = lifetimes.clone();
+        let _ = Stage2Config::from_measurements(&lifetimes);
+        assert_eq!(lifetimes, before);
     }
 
     #[test]
