@@ -93,7 +93,30 @@ pub struct Stage1Config {
     cutover_threshold_extents: u64,
 }
 
+/// Caller-measured inputs for [`Stage1Config::from_measurements`]. There is
+/// no executor measuring these yet; whoever constructs this supplies the
+/// numbers (e.g. from a previous migration or a volume dirty-rate probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stage1Measurements {
+    /// Dirty extents the first pre-copy round has to copy.
+    pub initial_dirty_extents: u64,
+    /// Rate at which the still-running source dirties volume bytes.
+    pub dirty_bytes_per_sec: u64,
+    /// Size of one extent in bytes.
+    pub extent_size_bytes: u64,
+    /// Sustained copy bandwidth to the target in bytes per second.
+    pub copy_bandwidth_bytes_per_sec: u64,
+    /// Downtime budget for the fenced final delta, in milliseconds.
+    pub downtime_budget_ms: u64,
+}
+
 impl Stage1Config {
+    /// Cap on `max_rounds` derived by [`Stage1Config::from_measurements`]:
+    /// a workload whose dirty set never shrinks to the cutover threshold
+    /// gets this many pre-copy rounds and then aborts `NonConverging`
+    /// instead of looping forever.
+    pub const MAX_DERIVED_ROUNDS: u32 = 64;
+
     /// `max_rounds` bounds pre-copy rounds (clamped to at least 1 so a
     /// migration always makes one attempt and always terminates).
     /// `cutover_threshold_extents` is the dirty-extent count at or below
@@ -104,6 +127,65 @@ impl Stage1Config {
             max_rounds: max_rounds.max(1),
             cutover_threshold_extents,
         }
+    }
+
+    /// Derive tuning from measured inputs instead of the fixed defaults.
+    ///
+    /// `cutover_threshold_extents` is the largest final delta copyable
+    /// within the downtime budget: `floor(bandwidth * budget / extent
+    /// size)`. It is 0 when even one extent exceeds the budget (or the
+    /// bandwidth, extent size, or budget is 0): only a fully clean dirty
+    /// set then cuts over within budget, rather than silently exceeding
+    /// the budget by one extent.
+    ///
+    /// `max_rounds` models each round as dirtying
+    /// `ceil(dirty_extents * dirty_bytes_per_sec / bandwidth)` new extents
+    /// while it copies (the extent size cancels: copy time is
+    /// `extents * extent_size / bandwidth`, and bytes dirtied in that time
+    /// re-dirty whole extents). It is the first round whose resulting
+    /// dirty set fits the threshold, at least 1, and
+    /// [`Stage1Config::MAX_DERIVED_ROUNDS`] when the dirty set never gets
+    /// there: dirty rate at or above the copy bandwidth, a stall above the
+    /// threshold from extent-granularity rounding (e.g. threshold 0 with
+    /// any dirtying at all), or zero bandwidth. The model assumes constant
+    /// dirty rate and bandwidth; it sizes the round bound, it does not
+    /// predict a specific migration.
+    pub fn from_measurements(m: Stage1Measurements) -> Self {
+        let threshold = if m.extent_size_bytes == 0 {
+            0
+        } else {
+            // u128: bandwidth * budget_ms can overflow u64.
+            let copyable_bytes =
+                m.copy_bandwidth_bytes_per_sec as u128 * m.downtime_budget_ms as u128 / 1_000;
+            u64::try_from(copyable_bytes / m.extent_size_bytes as u128).unwrap_or(u64::MAX)
+        };
+
+        let bandwidth = m.copy_bandwidth_bytes_per_sec;
+        let mut dirty = m.initial_dirty_extents;
+        let mut max_rounds = Self::MAX_DERIVED_ROUNDS;
+        if bandwidth > 0 {
+            for round in 1..=Self::MAX_DERIVED_ROUNDS {
+                // Extents dirtied while copying `dirty` extents. The
+                // product of two u64s fits in u128, so no overflow.
+                let next = u64::try_from(
+                    (dirty as u128 * m.dirty_bytes_per_sec as u128).div_ceil(bandwidth as u128),
+                )
+                .unwrap_or(u64::MAX);
+                if next <= threshold {
+                    max_rounds = round;
+                    break;
+                }
+                if next >= dirty {
+                    // Not shrinking (dirty rate >= bandwidth, or rounding
+                    // stall): later rounds stay at or above this dirty
+                    // set, so the threshold is unreachable. Keep the cap
+                    // so the planner still terminates in NonConverging.
+                    break;
+                }
+                dirty = next;
+            }
+        }
+        Self::new(max_rounds, threshold)
     }
 
     pub fn max_rounds(&self) -> u32 {
@@ -117,8 +199,9 @@ impl Stage1Config {
 
 impl Default for Stage1Config {
     fn default() -> Self {
-        // shortcut: fixed defaults (8 rounds, 16 extents); revisit with
-        // measured dirty rates and extent sizes once a real executor exists.
+        // shortcut: fixed defaults (8 rounds, 16 extents) remain until a
+        // real executor measures dirty rates and extent sizes and feeds
+        // them to Stage1Config::from_measurements.
         Self::new(8, 16)
     }
 }
@@ -686,6 +769,130 @@ mod tests {
     #[test]
     fn max_rounds_is_clamped_to_at_least_one() {
         assert_eq!(Stage1Config::new(0, 0).max_rounds(), 1);
+    }
+
+    fn measurements() -> Stage1Measurements {
+        Stage1Measurements {
+            initial_dirty_extents: 1_000,
+            dirty_bytes_per_sec: 5_000,
+            extent_size_bytes: 1_000,
+            copy_bandwidth_bytes_per_sec: 10_000,
+            downtime_budget_ms: 500,
+        }
+    }
+
+    #[test]
+    fn from_measurements_derives_exact_threshold_and_rounds() {
+        // Budget copies 10_000 B/s * 0.5 s = 5_000 bytes = 5 extents.
+        // Dirty set halves each round (5_000/10_000, ceiling):
+        // 1000 -> 500 -> 250 -> 125 -> 63 -> 32 -> 16 -> 8 -> 4 <= 5,
+        // so round 8 is the first that can cut over.
+        let config = Stage1Config::from_measurements(measurements());
+        assert_eq!(config.cutover_threshold_extents(), 5);
+        assert_eq!(config.max_rounds(), 8);
+    }
+
+    #[test]
+    fn from_measurements_threshold_floors_to_whole_extents() {
+        // 3_000_000 B/s * 0.25 s = 750_000 bytes; at 100_000 bytes per
+        // extent that is 7 whole extents, not 8 (8 would exceed budget).
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            extent_size_bytes: 100_000,
+            copy_bandwidth_bytes_per_sec: 3_000_000,
+            downtime_budget_ms: 250,
+            dirty_bytes_per_sec: 0,
+            ..measurements()
+        });
+        assert_eq!(config.cutover_threshold_extents(), 7);
+        // Nothing dirties during the copy, so one round reaches a clean set.
+        assert_eq!(config.max_rounds(), 1);
+    }
+
+    #[test]
+    fn from_measurements_threshold_is_zero_when_one_extent_exceeds_budget() {
+        // 1_000 B/s * 0.5 s = 500 bytes < one 1_000-byte extent: the
+        // threshold is 0, not a budget-breaking 1.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            copy_bandwidth_bytes_per_sec: 1_000,
+            dirty_bytes_per_sec: 0,
+            ..measurements()
+        });
+        assert_eq!(config.cutover_threshold_extents(), 0);
+        assert_eq!(config.max_rounds(), 1);
+    }
+
+    #[test]
+    fn from_measurements_caps_rounds_for_non_converging_dirty_rate() {
+        // Dirty rate == bandwidth: the dirty set never shrinks.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            dirty_bytes_per_sec: 10_000,
+            ..measurements()
+        });
+        assert_eq!(config.cutover_threshold_extents(), 5);
+        assert_eq!(config.max_rounds(), Stage1Config::MAX_DERIVED_ROUNDS);
+        // Dirty rate above bandwidth, even at u64 extremes, neither
+        // overflows nor panics and still caps.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            initial_dirty_extents: u64::MAX,
+            dirty_bytes_per_sec: u64::MAX,
+            copy_bandwidth_bytes_per_sec: 1,
+            ..measurements()
+        });
+        assert_eq!(config.max_rounds(), Stage1Config::MAX_DERIVED_ROUNDS);
+    }
+
+    #[test]
+    fn from_measurements_handles_degenerate_inputs() {
+        // Zero bandwidth: nothing is copyable within any budget and the
+        // dirty set cannot shrink; cap rounds so it still terminates.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            copy_bandwidth_bytes_per_sec: 0,
+            ..measurements()
+        });
+        assert_eq!(config.cutover_threshold_extents(), 0);
+        assert_eq!(config.max_rounds(), Stage1Config::MAX_DERIVED_ROUNDS);
+        // Zero extent size: threshold cannot be sized, so 0.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            extent_size_bytes: 0,
+            ..measurements()
+        });
+        assert_eq!(config.cutover_threshold_extents(), 0);
+        // Threshold 0 with ongoing dirtying stalls at 1 extent (ceiling),
+        // so this caps instead of claiming convergence.
+        assert_eq!(config.max_rounds(), Stage1Config::MAX_DERIVED_ROUNDS);
+        // Zero downtime budget: threshold 0; with no dirtying one round
+        // still reaches a clean set and can cut over.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            downtime_budget_ms: 0,
+            dirty_bytes_per_sec: 0,
+            ..measurements()
+        });
+        assert_eq!(config.cutover_threshold_extents(), 0);
+        assert_eq!(config.max_rounds(), 1);
+        // Already-clean volume: one round confirms it, never zero rounds.
+        let config = Stage1Config::from_measurements(Stage1Measurements {
+            initial_dirty_extents: 0,
+            ..measurements()
+        });
+        assert_eq!(config.max_rounds(), 1);
+    }
+
+    #[test]
+    fn from_measurements_config_drives_planner_to_cutover() {
+        // The derived config (8 rounds, threshold 5) is usable as-is:
+        // a dirty set shrinking to exactly the threshold fences.
+        let config = Stage1Config::from_measurements(measurements());
+        let (mut m, _) = Stage1Migration::start(config);
+        assert_eq!(
+            m.handle(Stage1Event::DeltaCopied {
+                round: 1,
+                dirty_extents: 5
+            }),
+            vec![Stage1Command::FenceSource]
+        );
+        // Default is unchanged for existing callers.
+        assert_eq!(Stage1Config::default().max_rounds(), 8);
+        assert_eq!(Stage1Config::default().cutover_threshold_extents(), 16);
     }
 
     #[test]
