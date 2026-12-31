@@ -65,7 +65,11 @@
 //!   checks run exactly as in [`Stage1CopyExecutor::apply`]: duplicate
 //!   and stale steps acknowledge without copying, and every batch of a
 //!   live step re-checks extent size and target divergence before
-//!   installing.
+//!   installing. A duplicate or stale acknowledgement never disturbs a
+//!   batched copy in flight (which may be a newer delivery of the same
+//!   step): it neither clears the in-flight position nor marks the
+//!   step completed, so the live copy's remaining batches still
+//!   install.
 //!
 //! shortcut: the one-call [`PreparedCopy`] form still materialises every
 //! dirty extent payload in memory; callers with large dirty sets should
@@ -634,7 +638,9 @@ impl Stage1CopyExecutor {
     /// Install a prepared copy into `target` and report the planner event.
     ///
     /// Duplicate and stale steps acknowledge without touching the target,
-    /// even if the target has since become live. Any other step refuses a
+    /// even if the target has since become live, and a stale
+    /// acknowledgement does not mark the step completed while a batched
+    /// copy is in flight. Any other step refuses a
     /// diverged target and an extent-size mismatch before installing, and
     /// a failed install leaves the target and this executor unchanged.
     pub fn apply<B: Backend>(
@@ -649,8 +655,16 @@ impl Stage1CopyExecutor {
         if prepared.snapshot_generation < self.copied_generation {
             // A newer snapshot already landed; this copy's extents are a
             // subset of what the target holds. Mark the step completed so
-            // a redelivery dedupes, but never overwrite newer data.
-            self.mark_completed(step);
+            // a redelivery dedupes, but never overwrite newer data. While
+            // a batched copy is in flight, marking could complete the
+            // very step still applying (a newer copy of this step, or a
+            // delta the final delta would dedupe), so its remaining
+            // batches would ack as duplicates and never install; leave
+            // completion state untouched then, and a redelivery after
+            // the in-flight copy finishes marks it.
+            if self.in_flight.is_none() {
+                self.mark_completed(step);
+            }
             return Ok(self.acknowledge(step, prepared.dirty_extents, CopyDisposition::Stale));
         }
         if let Some(in_flight) = self.in_flight {
@@ -801,7 +815,8 @@ impl Stage1CopyExecutor {
     /// already applied, same geometry) is acknowledged without
     /// re-copying. Duplicate
     /// and stale steps acknowledge without touching the target, exactly
-    /// as in [`Self::apply`].
+    /// as in [`Self::apply`], and without clearing an in-flight batched
+    /// copy or marking a step completed while one is in flight.
     ///
     /// Every batch of a live step re-checks the extent size and target
     /// divergence before installing. Intermediate batches install
@@ -817,10 +832,14 @@ impl Stage1CopyExecutor {
         target: &mut ExtentStore<B>,
     ) -> Result<BatchOutcome, CopyError> {
         let step = batch.step;
+        // Duplicate and stale acknowledgements never mutate completion
+        // or in-flight state while a batched copy is in flight: the
+        // in-flight copy may be a newer delivery of this same step, and
+        // clearing its position or marking the step completed would
+        // make its remaining batches dedupe as duplicates and silently
+        // lose their extents. A stale step is marked completed only
+        // when nothing is in flight, so a redelivery dedupes.
         if batch.duplicate || self.is_duplicate(step) {
-            if self.in_flight.is_some_and(|f| f.step == step) {
-                self.in_flight = None;
-            }
             return Ok(BatchOutcome::Duplicate(self.acknowledge(
                 step,
                 batch.dirty_extents,
@@ -828,10 +847,9 @@ impl Stage1CopyExecutor {
             )));
         }
         if batch.stale || batch.snapshot_generation < self.copied_generation {
-            if self.in_flight.is_some_and(|f| f.step == step) {
-                self.in_flight = None;
+            if self.in_flight.is_none() {
+                self.mark_completed(step);
             }
-            self.mark_completed(step);
             return Ok(BatchOutcome::Stale(self.acknowledge(
                 step,
                 batch.dirty_extents,
@@ -1727,6 +1745,84 @@ mod tests {
         }
         assert_eq!(target.read(0, 8).unwrap(), vec![2; 8]);
         assert_eq!(target.generation(), 2);
+    }
+
+    #[test]
+    fn stale_final_delta_during_in_flight_final_delta_does_not_destroy_it() {
+        // A final delta prepared at generation 1 is held back while delta
+        // rounds advance the copied generation past it; a newer final
+        // delta then starts applying in batches. Delivering the held
+        // stale copy mid-flight must acknowledge it without clearing the
+        // in-flight position or marking the final delta completed, or the
+        // live copy's remaining batches would dedupe as duplicates and
+        // their extents would never install. Both delivery forms of the
+        // stale copy (a batched batch and a one-call prepared copy) are
+        // exercised.
+        for batched_stale in [true, false] {
+            let mut source = store();
+            source.write(0, &[1; 8]).unwrap(); // generation 1
+            let mut target = store();
+            let mut executor = Stage1CopyExecutor::new();
+            let mut held_batched = executor
+                .prepare_batched_with_batch_size(CopyStep::FinalDelta, &source, 2)
+                .unwrap();
+            let held_batch = held_batched.next_batch(&source).unwrap().unwrap();
+            let held_prepared = executor.prepare(CopyStep::FinalDelta, &source).unwrap();
+
+            // Advance the copied generation past the held snapshot.
+            source.write(0, &[2; 8]).unwrap(); // generation 2
+            executor
+                .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+                .unwrap();
+            assert_eq!(executor.copied_generation(), 2);
+
+            // Five extents dirtied since then; the live final delta
+            // starts applying in batches of two.
+            for i in 0..5 {
+                source.write((i * 8) as u64, &[i as u8 + 3; 8]).unwrap();
+            }
+            let mut live = executor
+                .prepare_batched_with_batch_size(CopyStep::FinalDelta, &source, 2)
+                .unwrap();
+            assert_eq!(live.total_extents(), 5);
+            let first = live.next_batch(&source).unwrap().unwrap();
+            assert!(matches!(
+                executor.apply_batch(first, &mut target).unwrap(),
+                BatchOutcome::InProgress { .. }
+            ));
+
+            // The held stale copy lands now: ack stale, destroy nothing.
+            if batched_stale {
+                match executor.apply_batch(held_batch, &mut target).unwrap() {
+                    BatchOutcome::Stale(outcome) => {
+                        assert_eq!(outcome.copied_extents, 0);
+                        assert_eq!(outcome.copied_generation, 2);
+                    }
+                    other => panic!("unexpected batch outcome: {other:?}"),
+                }
+            } else {
+                let outcome = executor.apply(held_prepared, &mut target).unwrap();
+                assert_eq!(outcome.disposition, CopyDisposition::Stale);
+                assert_eq!(outcome.copied_extents, 0);
+                assert_eq!(outcome.copied_generation, 2);
+            }
+
+            // The live final delta still completes with every extent.
+            let outcome = loop {
+                let batch = live.next_batch(&source).unwrap().unwrap();
+                match executor.apply_batch(batch, &mut target).unwrap() {
+                    BatchOutcome::InProgress { .. } => {}
+                    BatchOutcome::Completed(outcome) => break outcome,
+                    other => panic!("unexpected batch outcome: {other:?}"),
+                }
+            };
+            assert_eq!(outcome.disposition, CopyDisposition::Applied);
+            assert_eq!(outcome.copied_extents, 5);
+            assert_eq!(outcome.event, Stage1Event::FinalDeltaCopied);
+            assert_eq!(outcome.copied_generation, source.generation());
+            assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
+            assert_eq!(target.generation(), source.generation());
+        }
     }
 
     #[test]
