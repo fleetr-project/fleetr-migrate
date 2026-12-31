@@ -55,7 +55,12 @@
 //!   [`Stage1CopyExecutor::reset_batched`] re-copies every batch and
 //!   converges to the same target contents. Batches must be applied in
 //!   order; a re-delivered batch is acknowledged without re-copying, and
-//!   only one batched step may be in flight at a time.
+//!   only one batched step may be in flight at a time. The first applied
+//!   batch pins the step's batch geometry (batch size and total extents):
+//!   a batch from a re-prepare of the same step with a different batch
+//!   size partitions the extents differently, so it is refused rather
+//!   than interleaved, and the final batch must account for every
+//!   extent before the step completes.
 //! - The duplicate, stale-snapshot, extent-size and target-divergence
 //!   checks run exactly as in [`Stage1CopyExecutor::apply`]: duplicate
 //!   and stale steps acknowledge without copying, and every batch of a
@@ -267,6 +272,8 @@ impl BatchedCopy {
             extent_size: self.extent_size,
             size: self.size,
             extents,
+            batch_extents: self.batch_extents,
+            total_extents: self.ids.len(),
             index,
             last,
             duplicate: self.duplicate,
@@ -286,6 +293,8 @@ pub struct CopyBatch {
     extent_size: u32,
     size: u64,
     extents: Vec<(ExtentId, Vec<u8>)>,
+    batch_extents: usize,
+    total_extents: usize,
     index: usize,
     last: bool,
     duplicate: bool,
@@ -311,6 +320,20 @@ impl CopyBatch {
     /// Number of extent payloads this batch carries.
     pub fn copied_extents(&self) -> usize {
         self.extents.len()
+    }
+
+    /// Maximum extents per batch in this batch's copy (its geometry,
+    /// with [`Self::total_extents`]): batches of one step must all
+    /// share it, so a re-prepare with a different batch size cannot
+    /// interleave with batches already applied.
+    pub fn batch_extents(&self) -> usize {
+        self.batch_extents
+    }
+
+    /// Total extent payloads this batch's copy carries across all its
+    /// batches.
+    pub fn total_extents(&self) -> usize {
+        self.total_extents
     }
 
     /// Position of this batch in its step, starting at 0. Batches apply
@@ -438,6 +461,28 @@ pub enum CopyError {
     /// with [`Stage1CopyExecutor::reset_batched`] and retrying the step)
     /// recovers.
     BatchOutOfOrder { expected: usize, got: usize },
+    /// A batch's geometry (batch size / total extents) differs from the
+    /// geometry the in-flight step started with: it came from a
+    /// re-prepare of the same step with a different batch size, whose
+    /// batches partition the extents differently, so interleaving it
+    /// could skip extents silently. Nothing was installed; finish the
+    /// in-flight step with its original geometry, or abandon it with
+    /// [`Stage1CopyExecutor::reset_batched`] and retry the whole step
+    /// at the new batch size.
+    BatchGeometryMismatch {
+        expected_batch_extents: usize,
+        expected_total_extents: usize,
+        got_batch_extents: usize,
+        got_total_extents: usize,
+    },
+    /// The final batch would complete the step without accounting for
+    /// every extent of the copy (applied plus this batch differs from
+    /// the copy's total), so completing would silently skip or
+    /// double-count extents. Nothing was installed.
+    BatchTotalMismatch {
+        expected_total_extents: usize,
+        applied_extents: usize,
+    },
     /// Another batched copy step is already in flight on this executor,
     /// so this step cannot start (or be applied one-call) until it
     /// finishes or is abandoned with
@@ -467,6 +512,22 @@ impl fmt::Display for CopyError {
             CopyError::BatchOutOfOrder { expected, got } => {
                 write!(f, "copy batch out of order: expected {expected}, got {got}")
             }
+            CopyError::BatchGeometryMismatch {
+                expected_batch_extents,
+                expected_total_extents,
+                got_batch_extents,
+                got_total_extents,
+            } => write!(
+                f,
+                "copy batch geometry mismatch: in-flight step has batch size                  {expected_batch_extents} over {expected_total_extents} extents,                  got batch size {got_batch_extents} over {got_total_extents} extents"
+            ),
+            CopyError::BatchTotalMismatch {
+                expected_total_extents,
+                applied_extents,
+            } => write!(
+                f,
+                "copy batch total mismatch: final batch accounts for                  {applied_extents} of {expected_total_extents} extents"
+            ),
             CopyError::BatchedCopyInFlight { step } => {
                 write!(f, "batched copy already in flight: {step:?}")
             }
@@ -491,6 +552,8 @@ impl From<VolumeError> for CopyError {
 struct InFlightBatch {
     step: CopyStep,
     snapshot_generation: u64,
+    batch_extents: usize,
+    total_extents: usize,
     next_index: usize,
     applied_extents: usize,
 }
@@ -731,9 +794,12 @@ impl Stage1CopyExecutor {
     ///
     /// Batches apply in index order and only one batched step may be in
     /// flight: a batch for a different step than the in-flight one is
-    /// [`CopyError::BatchedCopyInFlight`], a skipped index is
+    /// [`CopyError::BatchedCopyInFlight`], a batch whose geometry
+    /// (batch size / total extents) differs from the in-flight step's
+    /// is [`CopyError::BatchGeometryMismatch`], a skipped index is
     /// [`CopyError::BatchOutOfOrder`], and a re-delivered batch (index
-    /// already applied) is acknowledged without re-copying. Duplicate
+    /// already applied, same geometry) is acknowledged without
+    /// re-copying. Duplicate
     /// and stale steps acknowledge without touching the target, exactly
     /// as in [`Self::apply`].
     ///
@@ -779,6 +845,20 @@ impl Stage1CopyExecutor {
                     step: in_flight.step,
                 });
             }
+            if in_flight.batch_extents != batch.batch_extents
+                || in_flight.total_extents != batch.total_extents
+            {
+                // Same step and snapshot, but a different partition of
+                // the extents (a re-prepare at another batch size):
+                // its index does not mean the same extents, so
+                // interleaving could complete with extents skipped.
+                return Err(CopyError::BatchGeometryMismatch {
+                    expected_batch_extents: in_flight.batch_extents,
+                    expected_total_extents: in_flight.total_extents,
+                    got_batch_extents: batch.batch_extents,
+                    got_total_extents: batch.total_extents,
+                });
+            }
             if batch.index < in_flight.next_index {
                 // Re-delivery of a batch already installed: acknowledge
                 // without copying over whatever the target holds now.
@@ -814,6 +894,15 @@ impl Stage1CopyExecutor {
         let copied_extents = batch.extents.len();
         if batch.last {
             let applied_before = self.in_flight.map_or(0, |f| f.applied_extents);
+            if applied_before + copied_extents != batch.total_extents {
+                // Completing now would move the copied generation past
+                // extents that were never installed (or count some
+                // twice); refuse before touching the target.
+                return Err(CopyError::BatchTotalMismatch {
+                    expected_total_extents: batch.total_extents,
+                    applied_extents: applied_before + copied_extents,
+                });
+            }
             target.install(batch.snapshot_generation, batch.size, batch.extents)?;
             self.in_flight = None;
             self.copied_generation = batch.snapshot_generation;
@@ -832,6 +921,8 @@ impl Stage1CopyExecutor {
             let in_flight = self.in_flight.get_or_insert(InFlightBatch {
                 step,
                 snapshot_generation: batch.snapshot_generation,
+                batch_extents: batch.batch_extents,
+                total_extents: batch.total_extents,
                 next_index: 0,
                 applied_extents: 0,
             });
@@ -1515,6 +1606,98 @@ mod tests {
             executor.apply_batch(last, &mut target).unwrap(),
             BatchOutcome::Completed(_)
         ));
+        assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
+    }
+
+    #[test]
+    fn batched_mixed_batch_size_interleave_cannot_skip_extents() {
+        // A step started with one batch size, then re-prepared (the
+        // retry/re-delivery shape) with a different size: the second
+        // prepare's batches partition the extents differently, so
+        // applying one at the in-flight index must not complete the
+        // step with an extent silently skipped.
+        let source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut narrow = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = narrow.next_batch(&source).unwrap().unwrap();
+        executor.apply_batch(first.clone(), &mut target).unwrap();
+        // Same-geometry re-delivery still acknowledges without copying.
+        assert_eq!(
+            executor.apply_batch(first, &mut target).unwrap(),
+            BatchOutcome::InProgress {
+                copied_extents: 0,
+                next_index: 1
+            }
+        );
+
+        let mut wide = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 3)
+            .unwrap();
+        let _wide_first = wide.next_batch(&source).unwrap().unwrap();
+        let wide_last = wide.next_batch(&source).unwrap().unwrap();
+        assert!(wide_last.is_last());
+        // Extents 3 and 4 at index 1: accepting this would complete
+        // with extent 2 never installed.
+        assert_eq!(
+            executor.apply_batch(wide_last, &mut target),
+            Err(CopyError::BatchGeometryMismatch {
+                expected_batch_extents: 2,
+                expected_total_extents: 5,
+                got_batch_extents: 3,
+                got_total_extents: 5,
+            })
+        );
+        assert_eq!(executor.copied_generation(), 0);
+        assert_eq!(target.generation(), 0);
+
+        // Recovery: abandon the in-flight step and retry it whole at
+        // the new batch size; the target converges byte-identically.
+        executor.reset_batched();
+        let outcome = executor
+            .execute_batched_with_batch_size(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                3,
+            )
+            .unwrap();
+        assert_eq!(outcome.copied_extents, 5);
+        assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
+
+        // The mirror interleave (wide first, then narrow) is refused
+        // too, and the in-flight step still finishes normally after.
+        let source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut wide = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 3)
+            .unwrap();
+        let wide_first = wide.next_batch(&source).unwrap().unwrap();
+        executor.apply_batch(wide_first, &mut target).unwrap();
+        let mut narrow = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let _narrow_first = narrow.next_batch(&source).unwrap().unwrap();
+        let narrow_second = narrow.next_batch(&source).unwrap().unwrap();
+        assert_eq!(
+            executor.apply_batch(narrow_second, &mut target),
+            Err(CopyError::BatchGeometryMismatch {
+                expected_batch_extents: 3,
+                expected_total_extents: 5,
+                got_batch_extents: 2,
+                got_total_extents: 5,
+            })
+        );
+        assert_eq!(executor.copied_generation(), 0);
+
+        let wide_last = wide.next_batch(&source).unwrap().unwrap();
+        match executor.apply_batch(wide_last, &mut target).unwrap() {
+            BatchOutcome::Completed(outcome) => assert_eq!(outcome.copied_extents, 5),
+            other => panic!("unexpected batch outcome: {other:?}"),
+        }
         assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
     }
 
