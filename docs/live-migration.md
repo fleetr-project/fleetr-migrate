@@ -243,10 +243,42 @@ retains the target copy for recovery; after transfer it only removes
 the rollback option, and a later target failure then aborts with the
 checkpoint retained and no resume sent to the dead source.
 
-Not yet wired: the integration repo does not depend on this crate yet,
-so controller/executor wiring (driving these commands against real
-Nodes) is left to the live-migration E2E work (fleetr#149), which
-depends on this orchestration. Hypothesis: the command/event shapes
-above are sufficient for that wiring; verify by driving a real
-checkpoint/restore between two Nodes in fleetr#149 and recording where
-the shapes had to change.
+Wiring status: fleetr#149 has landed, so the integration repo now
+dev-depends on this crate and its E2E
+(`tests/live_migration.rs` in fleetr) drives this orchestration state
+machine through a real same-arch CRIU checkpoint/restore on CI
+(`.github/workflows/live-migration-e2e.yml` runs it as root with
+`FLEETR_REQUIRE_CRIU=1`, so a skip is a failure). That proves the
+command ordering end to end — pre-copy, checkpoint, transfer, restore,
+readiness, endpoint switch only after readiness, teardown only after
+cutover — with the workload's counter sequence consecutive across the
+move; downtime (checkpoint to endpoint switch) is measured and printed
+by the test on each run, with only a 60 s sanity ceiling asserted, so
+no numeric downtime bound is claimed yet.
+
+What that E2E does not prove, and what is still not wired:
+
+- **Cross-host transfer.** Both Nodes are simulated as separate
+  directories on one CI host: the checkpoint image is copied file by
+  file locally and verified byte-identical, and the workload's open
+  state file keeps its original path across the restore, so the volume
+  pre-copy is asserted as a snapshot, not as the restored process's
+  write target. No checkpoint image has crossed a network between two
+  real Nodes.
+- **Operator-facing agent/ctl wiring.** This crate is a
+  dev-dependency of the integration repo only; its `Cargo.toml` states
+  the shipped binary does not link it until agent/ctl wiring lands,
+  and there is no `ctl` migration command and no agent executor
+  driving these commands against real Nodes.
+- **Measured config derivation from a real executor.**
+  `Stage1Config::from_measurements` and
+  `Stage2Config::from_measurements` exist, but nothing measures dirty
+  rates, extent sizes, or connection lifetimes from a running executor
+  and feeds them in; the fixed defaults remain (the two `shortcut:`
+  comments in `src/migration.rs`).
+
+Hypothesis: the command/event shapes above are sufficient for the
+agent/ctl wiring; verify by driving a real checkpoint/restore between
+two Nodes through that wiring — including cross-host image transfer —
+and recording where the shapes had to change and what downtime was
+measured.
