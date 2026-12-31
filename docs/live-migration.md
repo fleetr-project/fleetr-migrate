@@ -171,10 +171,15 @@ timeout — `forced_drain` records which happened so callers can measure it.
 
 Implemented here: both planners, their invariants, and deterministic tests
 (unit transitions, failure paths, and the drop/delay write-counter
-simulator). Not implemented: any executor (copying real extents, fencing a
+simulator), plus the stage-1 copy executor adapter (`src/executor.rs`,
+child issue 1): it turns `CopyDelta`/`CopyFinalDelta` into extent copies
+driven by fleetr-volume's `dirty_since`, dedupes by step, refuses stale
+snapshots and diverged targets, and reports `DeltaCopied` /
+`FinalDeltaCopied` with the copied generation. It is not wired into the
+integration binary. Not implemented: the rest of any executor (fencing a
 real Pod, switching real targets), controller driving, or API/ctl surface.
-Those are the child issues below, sequenced for the runner; cross-repo
-children are listed for the planner to file in their repos.
+Those are the remaining child issues below, sequenced for the runner;
+cross-repo children are listed for the planner to file in their repos.
 
 ## Child issues
 
