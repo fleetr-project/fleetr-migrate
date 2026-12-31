@@ -33,13 +33,44 @@
 //! reordered deliveries land. [`Stage1CopyExecutor::execute`] is the
 //! one-call form for a source and target in the same process.
 //!
-//! shortcut: a prepared copy materialises every dirty extent payload in
-//! memory; revisit with a streaming ship/apply path when volume sizes make
-//! that allocation matter. Executor state (copied generation, completed
-//! steps) is likewise in-memory only; revisit when the controller persists
-//! migration state, since a restarted executor must resume dedupe rather
-//! than restart it (the target-divergence check still refuses to overwrite
-//! a target that has moved on).
+//! The batched form ([`Stage1CopyExecutor::prepare_batched`] /
+//! [`BatchedCopy::next_batch`] / [`Stage1CopyExecutor::apply_batch`], or
+//! [`Stage1CopyExecutor::execute_batched`] in-process) ships the same step
+//! in batches of at most a configured number of extents, so at most one
+//! batch of payloads is materialised at a time. It keeps the safety
+//! properties above at the same points:
+//!
+//! - Preparing a batched copy first reads (and discards) every dirty
+//!   extent, so a corrupt source extent fails the step before any batch
+//!   is handed out and before the target is touched — the same
+//!   all-or-nothing failure point as [`Stage1CopyExecutor::prepare`], at
+//!   the cost of reading each dirty extent twice. Only extent ids are
+//!   retained between batches, never payloads.
+//! - Intermediate batches install payloads without moving the target
+//!   generation or size; only the final batch moves them to the snapshot
+//!   generation and marks the step completed. A failure mid-step (for
+//!   example a source extent corrupted after preparation) therefore
+//!   leaves the copied generation unchanged and the step uncompleted,
+//!   and retrying the whole step after
+//!   [`Stage1CopyExecutor::reset_batched`] re-copies every batch and
+//!   converges to the same target contents. Batches must be applied in
+//!   order; a re-delivered batch is acknowledged without re-copying, and
+//!   only one batched step may be in flight at a time.
+//! - The duplicate, stale-snapshot, extent-size and target-divergence
+//!   checks run exactly as in [`Stage1CopyExecutor::apply`]: duplicate
+//!   and stale steps acknowledge without copying, and every batch of a
+//!   live step re-checks extent size and target divergence before
+//!   installing.
+//!
+//! shortcut: the one-call [`PreparedCopy`] form still materialises every
+//! dirty extent payload in memory; callers with large dirty sets should
+//! use the batched form, and revisit removing the one-call form once the
+//! integration binary's transport ships batches. Executor state (copied
+//! generation, completed steps, in-flight batch position) is likewise
+//! in-memory only; revisit when the controller persists migration state,
+//! since a restarted executor must resume dedupe rather than restart it
+//! (the target-divergence check still refuses to overwrite a target that
+//! has moved on).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -129,6 +160,180 @@ impl PreparedCopy {
     }
 }
 
+/// Default number of extents per batch in the batched copy path. At the
+/// default 1 MiB extent size this bounds materialised payloads to about
+/// 16 MiB per batch.
+pub const DEFAULT_BATCH_EXTENTS: usize = 16;
+
+/// A batched copy step being pulled from the source, one batch at a time.
+///
+/// Created by [`Stage1CopyExecutor::prepare_batched`]; the caller pulls
+/// batches with [`Self::next_batch`] and applies each to the target with
+/// [`Stage1CopyExecutor::apply_batch`] before pulling the next, so at most
+/// one batch of payloads exists at a time. Only the dirty extent ids are
+/// retained here.
+///
+/// A duplicate or stale step prepares to a single empty batch flagged as
+/// such, without reading the source payloads at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedCopy {
+    step: CopyStep,
+    snapshot_generation: u64,
+    dirty_extents: u64,
+    extent_size: u32,
+    size: u64,
+    ids: Vec<ExtentId>,
+    batch_extents: usize,
+    cursor: usize,
+    duplicate: bool,
+    stale: bool,
+    exhausted: bool,
+}
+
+impl BatchedCopy {
+    pub fn step(&self) -> CopyStep {
+        self.step
+    }
+
+    /// Source generation this copy snapshots.
+    pub fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    /// Extents dirtied after the snapshot, as reported to the planner
+    /// when the final batch applies.
+    pub fn dirty_extents(&self) -> u64 {
+        self.dirty_extents
+    }
+
+    /// Maximum extents per batch (at least 1).
+    pub fn batch_extents(&self) -> usize {
+        self.batch_extents
+    }
+
+    /// Total extent payloads this copy will carry across all batches.
+    pub fn total_extents(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Extent payloads not yet pulled into a batch.
+    pub fn remaining_extents(&self) -> usize {
+        self.ids.len() - self.cursor
+    }
+
+    /// Re-read how many extents were dirtied after this copy's snapshot,
+    /// like [`PreparedCopy::refresh_dirty_extents`]. Batches pulled after
+    /// the refresh carry the new count; call it before pulling the final
+    /// batch for the count to reach the planner event.
+    pub fn refresh_dirty_extents<B: Backend>(&mut self, source: &ExtentStore<B>) {
+        if !self.duplicate && !self.stale {
+            self.dirty_extents = source.dirty_since(self.snapshot_generation).len() as u64;
+        }
+    }
+
+    /// Pull the next batch of at most `batch_extents` payloads from
+    /// `source`, or `None` once every batch has been pulled. The final
+    /// batch is flagged [`CopyBatch::is_last`]; an empty dirty set (and a
+    /// duplicate or stale step) yields a single empty final batch, so
+    /// applying it still completes or acknowledges the step.
+    ///
+    /// A read failure leaves the cursor where it was, so the same batch
+    /// can be pulled again once the source is repaired; alternatively the
+    /// caller abandons this copy, calls
+    /// [`Stage1CopyExecutor::reset_batched`], and retries the whole step.
+    pub fn next_batch<B: Backend>(
+        &mut self,
+        source: &ExtentStore<B>,
+    ) -> Result<Option<CopyBatch>, CopyError> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        let index = self.cursor / self.batch_extents;
+        let end = (self.cursor + self.batch_extents).min(self.ids.len());
+        let mut extents = Vec::with_capacity(end - self.cursor);
+        for &id in &self.ids[self.cursor..end] {
+            // On error the cursor has not moved: the batch is retryable.
+            extents.push((id, source.read_extent(id)?));
+        }
+        self.cursor = end;
+        let last = self.cursor >= self.ids.len();
+        if last {
+            self.exhausted = true;
+        }
+        Ok(Some(CopyBatch {
+            step: self.step,
+            snapshot_generation: self.snapshot_generation,
+            dirty_extents: self.dirty_extents,
+            extent_size: self.extent_size,
+            size: self.size,
+            extents,
+            index,
+            last,
+            duplicate: self.duplicate,
+            stale: self.stale,
+        }))
+    }
+}
+
+/// One batch of a batched copy step, ready to apply to the target with
+/// [`Stage1CopyExecutor::apply_batch`]. Carries at most the configured
+/// batch bound of extent payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyBatch {
+    step: CopyStep,
+    snapshot_generation: u64,
+    dirty_extents: u64,
+    extent_size: u32,
+    size: u64,
+    extents: Vec<(ExtentId, Vec<u8>)>,
+    index: usize,
+    last: bool,
+    duplicate: bool,
+    stale: bool,
+}
+
+impl CopyBatch {
+    pub fn step(&self) -> CopyStep {
+        self.step
+    }
+
+    /// Source generation this batch's copy snapshots.
+    pub fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    /// Extents dirtied after the snapshot, as reported to the planner
+    /// when the final batch applies.
+    pub fn dirty_extents(&self) -> u64 {
+        self.dirty_extents
+    }
+
+    /// Number of extent payloads this batch carries.
+    pub fn copied_extents(&self) -> usize {
+        self.extents.len()
+    }
+
+    /// Position of this batch in its step, starting at 0. Batches apply
+    /// in index order.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Whether this is the step's final batch: applying it moves the
+    /// target to the snapshot generation and completes the step.
+    pub fn is_last(&self) -> bool {
+        self.last
+    }
+
+    /// Re-read how many extents were dirtied after this batch's snapshot,
+    /// like [`PreparedCopy::refresh_dirty_extents`].
+    pub fn refresh_dirty_extents<B: Backend>(&mut self, source: &ExtentStore<B>) {
+        if !self.duplicate && !self.stale {
+            self.dirty_extents = source.dirty_since(self.snapshot_generation).len() as u64;
+        }
+    }
+}
+
 /// How an applied copy step was handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyDisposition {
@@ -155,6 +360,58 @@ pub struct CopyOutcome {
     pub disposition: CopyDisposition,
 }
 
+/// Result of applying one batch of a batched copy step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchOutcome {
+    /// An intermediate batch was installed (or a re-delivered batch was
+    /// acknowledged without re-copying, with `copied_extents` 0). The
+    /// step is not completed and the copied generation has not moved;
+    /// `next_index` is the batch index expected next.
+    InProgress {
+        copied_extents: usize,
+        next_index: usize,
+    },
+    /// The final batch applied and the step completed.
+    Completed(CopyOutcome),
+    /// The step was already acknowledged; it was acknowledged again
+    /// without copying.
+    Duplicate(CopyOutcome),
+    /// The snapshot generation is older than the generation already
+    /// applied to the target; it was acknowledged without overwriting
+    /// newer extents.
+    Stale(CopyOutcome),
+}
+
+impl BatchOutcome {
+    /// Extents actually installed by this batch (0 for a duplicate,
+    /// stale, or re-delivered batch).
+    pub fn copied_extents(&self) -> usize {
+        match self {
+            BatchOutcome::InProgress { copied_extents, .. } => *copied_extents,
+            BatchOutcome::Completed(outcome)
+            | BatchOutcome::Duplicate(outcome)
+            | BatchOutcome::Stale(outcome) => outcome.copied_extents,
+        }
+    }
+
+    /// The planner-facing outcome, once the step has completed or been
+    /// acknowledged; `None` while batches are still in progress.
+    pub fn outcome(&self) -> Option<&CopyOutcome> {
+        match self {
+            BatchOutcome::InProgress { .. } => None,
+            BatchOutcome::Completed(outcome)
+            | BatchOutcome::Duplicate(outcome)
+            | BatchOutcome::Stale(outcome) => Some(outcome),
+        }
+    }
+
+    /// Whether the step is finished (completed, duplicate, or stale) and
+    /// no further batches should be applied for it.
+    pub fn is_finished(&self) -> bool {
+        self.outcome().is_some()
+    }
+}
+
 /// A copy step that could not be performed. The caller maps this to
 /// `Stage1Event::TargetFailed`; the target and the executor state are
 /// unchanged, so the step may be retried.
@@ -175,6 +432,17 @@ pub enum CopyError {
     },
     /// `execute` was given a planner command that is not a copy step.
     UnsupportedCommand(Stage1Command),
+    /// A batch arrived out of order: batches of a step apply in index
+    /// order, and `expected` is the next index the executor will accept.
+    /// Nothing was installed; delivering the expected batch (or resetting
+    /// with [`Stage1CopyExecutor::reset_batched`] and retrying the step)
+    /// recovers.
+    BatchOutOfOrder { expected: usize, got: usize },
+    /// Another batched copy step is already in flight on this executor,
+    /// so this step cannot start (or be applied one-call) until it
+    /// finishes or is abandoned with
+    /// [`Stage1CopyExecutor::reset_batched`].
+    BatchedCopyInFlight { step: CopyStep },
 }
 
 impl fmt::Display for CopyError {
@@ -196,6 +464,12 @@ impl fmt::Display for CopyError {
             CopyError::UnsupportedCommand(command) => {
                 write!(f, "not a copy command: {command:?}")
             }
+            CopyError::BatchOutOfOrder { expected, got } => {
+                write!(f, "copy batch out of order: expected {expected}, got {got}")
+            }
+            CopyError::BatchedCopyInFlight { step } => {
+                write!(f, "batched copy already in flight: {step:?}")
+            }
         }
     }
 }
@@ -210,11 +484,23 @@ impl From<VolumeError> for CopyError {
 
 /// Copy executor for one stage-1 migration: tracks the generation copied
 /// to the target and which steps have been acknowledged.
+/// A batched copy step whose intermediate batches have started applying:
+/// the next batch index expected, and how many extents have been
+/// installed so far (reported in the final outcome).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlightBatch {
+    step: CopyStep,
+    snapshot_generation: u64,
+    next_index: usize,
+    applied_extents: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Stage1CopyExecutor {
     copied_generation: u64,
     completed_rounds: BTreeSet<u32>,
     final_delta_done: bool,
+    in_flight: Option<InFlightBatch>,
 }
 
 impl Stage1CopyExecutor {
@@ -304,6 +590,14 @@ impl Stage1CopyExecutor {
             self.mark_completed(step);
             return Ok(self.acknowledge(step, prepared.dirty_extents, CopyDisposition::Stale));
         }
+        if let Some(in_flight) = self.in_flight {
+            // A batched step is part-applied to the target; a one-call
+            // copy interleaved with it could install over (or be
+            // overwritten by) its remaining batches.
+            return Err(CopyError::BatchedCopyInFlight {
+                step: in_flight.step,
+            });
+        }
         if prepared.extent_size != target.extent_size() {
             return Err(CopyError::ExtentSizeMismatch {
                 source: prepared.extent_size,
@@ -344,6 +638,286 @@ impl Stage1CopyExecutor {
         let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
         let prepared = self.prepare(step, source)?;
         self.apply(prepared, target)
+    }
+
+    /// Prepare one copy step for batched shipping with the default batch
+    /// bound ([`DEFAULT_BATCH_EXTENTS`]); see
+    /// [`Self::prepare_batched_with_batch_size`].
+    pub fn prepare_batched<B: Backend>(
+        &self,
+        step: CopyStep,
+        source: &ExtentStore<B>,
+    ) -> Result<BatchedCopy, CopyError> {
+        self.prepare_batched_with_batch_size(step, source, DEFAULT_BATCH_EXTENTS)
+    }
+
+    /// Prepare one copy step for batched shipping: snapshot the source
+    /// generation and record exactly the extents dirtied since the copied
+    /// generation, to be pulled in batches of at most `batch_extents`
+    /// payloads (0 is clamped to 1) via [`BatchedCopy::next_batch`].
+    ///
+    /// Every dirty extent is read and discarded here first, so a corrupt
+    /// source extent fails preparation before any batch is handed out
+    /// and before the target is touched, preserving the one-call path's
+    /// all-or-nothing failure point; payloads are then re-read batch by
+    /// batch, so at most one batch is materialised at a time.
+    ///
+    /// A duplicate step, and a step whose snapshot generation is already
+    /// older than the copied generation, prepare to a single empty batch
+    /// without reading payloads: acknowledging them must not depend on
+    /// the source still holding the old snapshot.
+    pub fn prepare_batched_with_batch_size<B: Backend>(
+        &self,
+        step: CopyStep,
+        source: &ExtentStore<B>,
+        batch_extents: usize,
+    ) -> Result<BatchedCopy, CopyError> {
+        let batch_extents = batch_extents.max(1);
+        if self.is_duplicate(step) {
+            return Ok(BatchedCopy {
+                step,
+                snapshot_generation: self.copied_generation,
+                dirty_extents: 0,
+                extent_size: source.extent_size(),
+                size: source.size(),
+                ids: Vec::new(),
+                batch_extents,
+                cursor: 0,
+                duplicate: true,
+                stale: false,
+                exhausted: false,
+            });
+        }
+        let snapshot_generation = source.generation();
+        if snapshot_generation < self.copied_generation {
+            return Ok(BatchedCopy {
+                step,
+                snapshot_generation,
+                dirty_extents: 0,
+                extent_size: source.extent_size(),
+                size: source.size(),
+                ids: Vec::new(),
+                batch_extents,
+                cursor: 0,
+                duplicate: false,
+                stale: true,
+                exhausted: false,
+            });
+        }
+        let ids = source.dirty_since(self.copied_generation);
+        // Validation pass: prove every dirty extent is readable before
+        // any batch can install, discarding each payload so memory stays
+        // bounded by one extent here and one batch while shipping.
+        for &id in &ids {
+            source.read_extent(id)?;
+        }
+        let dirty_extents = source.dirty_since(snapshot_generation).len() as u64;
+        Ok(BatchedCopy {
+            step,
+            snapshot_generation,
+            dirty_extents,
+            extent_size: source.extent_size(),
+            size: source.size(),
+            ids,
+            batch_extents,
+            cursor: 0,
+            duplicate: false,
+            stale: false,
+            exhausted: false,
+        })
+    }
+
+    /// Install one batch of a batched copy step into `target`.
+    ///
+    /// Batches apply in index order and only one batched step may be in
+    /// flight: a batch for a different step than the in-flight one is
+    /// [`CopyError::BatchedCopyInFlight`], a skipped index is
+    /// [`CopyError::BatchOutOfOrder`], and a re-delivered batch (index
+    /// already applied) is acknowledged without re-copying. Duplicate
+    /// and stale steps acknowledge without touching the target, exactly
+    /// as in [`Self::apply`].
+    ///
+    /// Every batch of a live step re-checks the extent size and target
+    /// divergence before installing. Intermediate batches install
+    /// payloads without moving the target generation or size; the final
+    /// batch moves them to the snapshot generation, marks the step
+    /// completed, and returns the planner event. A failed batch installs
+    /// nothing and does not advance the expected index, so it can be
+    /// retried, or the whole step retried after
+    /// [`Self::reset_batched`].
+    pub fn apply_batch<B: Backend>(
+        &mut self,
+        batch: CopyBatch,
+        target: &mut ExtentStore<B>,
+    ) -> Result<BatchOutcome, CopyError> {
+        let step = batch.step;
+        if batch.duplicate || self.is_duplicate(step) {
+            if self.in_flight.is_some_and(|f| f.step == step) {
+                self.in_flight = None;
+            }
+            return Ok(BatchOutcome::Duplicate(self.acknowledge(
+                step,
+                batch.dirty_extents,
+                CopyDisposition::Duplicate,
+            )));
+        }
+        if batch.stale || batch.snapshot_generation < self.copied_generation {
+            if self.in_flight.is_some_and(|f| f.step == step) {
+                self.in_flight = None;
+            }
+            self.mark_completed(step);
+            return Ok(BatchOutcome::Stale(self.acknowledge(
+                step,
+                batch.dirty_extents,
+                CopyDisposition::Stale,
+            )));
+        }
+        if let Some(in_flight) = self.in_flight {
+            if in_flight.step != step || in_flight.snapshot_generation != batch.snapshot_generation
+            {
+                return Err(CopyError::BatchedCopyInFlight {
+                    step: in_flight.step,
+                });
+            }
+            if batch.index < in_flight.next_index {
+                // Re-delivery of a batch already installed: acknowledge
+                // without copying over whatever the target holds now.
+                return Ok(BatchOutcome::InProgress {
+                    copied_extents: 0,
+                    next_index: in_flight.next_index,
+                });
+            }
+            if batch.index > in_flight.next_index {
+                return Err(CopyError::BatchOutOfOrder {
+                    expected: in_flight.next_index,
+                    got: batch.index,
+                });
+            }
+        } else if batch.index != 0 {
+            return Err(CopyError::BatchOutOfOrder {
+                expected: 0,
+                got: batch.index,
+            });
+        }
+        if batch.extent_size != target.extent_size() {
+            return Err(CopyError::ExtentSizeMismatch {
+                source: batch.extent_size,
+                target: target.extent_size(),
+            });
+        }
+        if target.generation() != self.copied_generation {
+            return Err(CopyError::TargetDiverged {
+                copied_generation: self.copied_generation,
+                target_generation: target.generation(),
+            });
+        }
+        let copied_extents = batch.extents.len();
+        if batch.last {
+            let applied_before = self.in_flight.map_or(0, |f| f.applied_extents);
+            target.install(batch.snapshot_generation, batch.size, batch.extents)?;
+            self.in_flight = None;
+            self.copied_generation = batch.snapshot_generation;
+            self.mark_completed(step);
+            Ok(BatchOutcome::Completed(CopyOutcome {
+                event: step.event(batch.dirty_extents),
+                copied_generation: self.copied_generation,
+                copied_extents: applied_before + copied_extents,
+                disposition: CopyDisposition::Applied,
+            }))
+        } else {
+            // Payloads only: the target generation and size move on the
+            // final batch, so a mid-step failure leaves the copied
+            // generation unchanged and the step retryable.
+            target.install_repaired(batch.extents)?;
+            let in_flight = self.in_flight.get_or_insert(InFlightBatch {
+                step,
+                snapshot_generation: batch.snapshot_generation,
+                next_index: 0,
+                applied_extents: 0,
+            });
+            in_flight.next_index = batch.index + 1;
+            in_flight.applied_extents += copied_extents;
+            Ok(BatchOutcome::InProgress {
+                copied_extents,
+                next_index: in_flight.next_index,
+            })
+        }
+    }
+
+    /// Abandon any in-flight batched copy step without completing it, so
+    /// the step (or another) can be retried from its first batch.
+    /// Payloads from batches already applied stay in the target, but the
+    /// copied generation and completed steps are unchanged, and a retry
+    /// re-copies every batch and converges to the same contents. A no-op
+    /// when no batched step is in flight.
+    pub fn reset_batched(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// Execute one planner copy command in batches with the default
+    /// batch bound ([`DEFAULT_BATCH_EXTENTS`]); see
+    /// [`Self::execute_batched_with_batch_size`].
+    pub fn execute_batched<S: Backend, T: Backend>(
+        &mut self,
+        command: Stage1Command,
+        source: &ExtentStore<S>,
+        target: &mut ExtentStore<T>,
+    ) -> Result<CopyOutcome, CopyError> {
+        self.execute_batched_with_batch_size(command, source, target, DEFAULT_BATCH_EXTENTS)
+    }
+
+    /// Execute one planner copy command against `source` and `target` in
+    /// this process, pulling and applying batches of at most
+    /// `batch_extents` payloads so peak payload memory is bounded by one
+    /// batch instead of the whole dirty set. Semantics match
+    /// [`Self::execute`]; on failure the in-flight batch position is
+    /// reset, so the step can be retried whole.
+    pub fn execute_batched_with_batch_size<S: Backend, T: Backend>(
+        &mut self,
+        command: Stage1Command,
+        source: &ExtentStore<S>,
+        target: &mut ExtentStore<T>,
+        batch_extents: usize,
+    ) -> Result<CopyOutcome, CopyError> {
+        let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
+        let mut batched = self.prepare_batched_with_batch_size(step, source, batch_extents)?;
+        loop {
+            let batch = match batched.next_batch(source) {
+                Ok(Some(batch)) => batch,
+                Ok(None) => {
+                    // Unreachable: the final batch always finishes the
+                    // step. Reset rather than leave a phantom in-flight.
+                    self.reset_batched_step(step);
+                    return Err(CopyError::BatchOutOfOrder {
+                        expected: 0,
+                        got: 0,
+                    });
+                }
+                Err(e) => {
+                    self.reset_batched_step(step);
+                    return Err(e);
+                }
+            };
+            match self.apply_batch(batch, target) {
+                Ok(outcome) => {
+                    if let Some(outcome) = outcome.outcome() {
+                        return Ok(*outcome);
+                    }
+                }
+                Err(e) => {
+                    self.reset_batched_step(step);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Clear the in-flight position only if it belongs to `step`, so a
+    /// failed attempt never abandons a different step's progress.
+    fn reset_batched_step(&mut self, step: CopyStep) {
+        if self.in_flight.is_some_and(|f| f.step == step) {
+            self.in_flight = None;
+        }
     }
 
     fn mark_completed(&mut self, step: CopyStep) {
@@ -663,5 +1237,405 @@ mod tests {
         assert_eq!(commands, vec![Stage1Command::VerifyTarget]);
         assert_eq!(target.read(0, 16).unwrap(), source.read(0, 16).unwrap());
         assert_eq!(target.generation(), source.generation());
+    }
+    fn source_with_extents(n: usize) -> ExtentStore<MemBackend> {
+        let mut source = store();
+        for i in 0..n {
+            source.write((i * 8) as u64, &[i as u8 + 1; 8]).unwrap();
+        }
+        source
+    }
+
+    #[test]
+    fn batched_copy_respects_bound_and_copies_across_batches() {
+        let source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        assert_eq!(batched.total_extents(), 5);
+        assert_eq!(batched.batch_extents(), 2);
+
+        let mut batch_sizes = Vec::new();
+        let outcome = loop {
+            let batch = batched.next_batch(&source).unwrap().unwrap();
+            assert!(batch.copied_extents() <= 2, "batch exceeds the bound");
+            batch_sizes.push(batch.copied_extents());
+            let last = batch.is_last();
+            match executor.apply_batch(batch, &mut target).unwrap() {
+                BatchOutcome::InProgress { next_index, .. } => {
+                    assert!(!last);
+                    assert_eq!(next_index, batch_sizes.len());
+                    // Intermediate batches move neither the target
+                    // generation nor the executor's copied generation.
+                    assert_eq!(target.generation(), 0);
+                    assert_eq!(executor.copied_generation(), 0);
+                }
+                BatchOutcome::Completed(outcome) => {
+                    assert!(last);
+                    break outcome;
+                }
+                other => panic!("unexpected batch outcome: {other:?}"),
+            }
+        };
+        assert_eq!(batch_sizes, vec![2, 2, 1]);
+        assert!(batched.next_batch(&source).unwrap().is_none());
+        assert_eq!(outcome.copied_extents, 5);
+        assert_eq!(outcome.copied_generation, source.generation());
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+        assert_eq!(
+            outcome.event,
+            Stage1Event::DeltaCopied {
+                round: 1,
+                dirty_extents: 0
+            }
+        );
+        assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
+        assert_eq!(target.generation(), source.generation());
+    }
+
+    #[test]
+    fn batched_failure_mid_step_leaves_step_retryable_and_retry_converges() {
+        let mut source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        assert!(matches!(
+            executor.apply_batch(first, &mut target).unwrap(),
+            BatchOutcome::InProgress { .. }
+        ));
+
+        // Corrupt an extent in a later batch after preparation: pulling
+        // that batch fails, the step stays uncompleted, and neither the
+        // copied generation nor the target generation has moved.
+        source.backend_mut().blob_mut(ExtentId(3)).unwrap()[0] ^= 0xFF;
+        assert_eq!(
+            batched.next_batch(&source),
+            Err(CopyError::Volume(VolumeError::Corrupt(ExtentId(3))))
+        );
+        assert_eq!(executor.copied_generation(), 0);
+        assert_eq!(target.generation(), 0);
+
+        // Repair, abandon the part-applied step, and retry it whole: the
+        // target converges byte-identically to the source.
+        source.backend_mut().blob_mut(ExtentId(3)).unwrap()[0] ^= 0xFF;
+        executor.reset_batched();
+        let outcome = executor
+            .execute_batched_with_batch_size(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                2,
+            )
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+        assert_eq!(outcome.copied_extents, 5);
+        assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
+        assert_eq!(target.generation(), source.generation());
+    }
+
+    #[test]
+    fn batched_prepare_validates_before_touching_target() {
+        let mut source = source_with_extents(3);
+        source.backend_mut().blob_mut(ExtentId(2)).unwrap()[0] ^= 0xFF;
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        // A corrupt dirty extent fails preparation itself, so no batch is
+        // ever handed out and the target is untouched.
+        assert_eq!(
+            executor.prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2),
+            Err(CopyError::Volume(VolumeError::Corrupt(ExtentId(2))))
+        );
+        assert_eq!(target.generation(), 0);
+        assert_eq!(target.size(), 0);
+        assert_eq!(executor.copied_generation(), 0);
+
+        // The step was not marked completed or left in flight: repair and
+        // retry without a reset.
+        source.backend_mut().blob_mut(ExtentId(2)).unwrap()[0] ^= 0xFF;
+        let outcome = executor
+            .execute_batched_with_batch_size(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                2,
+            )
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+        assert_eq!(target.read(0, 24).unwrap(), source.read(0, 24).unwrap());
+    }
+
+    #[test]
+    fn batched_diverged_target_and_mismatched_extent_size_are_refused() {
+        let source = source_with_extents(3);
+        let mut executor = Stage1CopyExecutor::new();
+
+        let mut diverged = store();
+        diverged.write(0, &[7; 8]).unwrap();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        assert_eq!(
+            executor.apply_batch(first, &mut diverged),
+            Err(CopyError::TargetDiverged {
+                copied_generation: 0,
+                target_generation: 1
+            })
+        );
+        assert_eq!(diverged.read(0, 8).unwrap(), vec![7; 8]);
+        assert_eq!(executor.copied_generation(), 0);
+
+        // The refusal left nothing in flight: the same step applies to a
+        // sound target without a reset.
+        let mut target = store();
+        let outcome = executor
+            .execute_batched_with_batch_size(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                2,
+            )
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+
+        // Extent-size mismatch is refused on the first batch too.
+        let source = source_with_extents(3);
+        let mut executor = Stage1CopyExecutor::new();
+        let mut mismatched = ExtentStore::with_extent_size(MemBackend::new(), 16).unwrap();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        assert_eq!(
+            executor.apply_batch(first, &mut mismatched),
+            Err(CopyError::ExtentSizeMismatch {
+                source: 8,
+                target: 16
+            })
+        );
+        assert_eq!(mismatched.generation(), 0);
+        assert_eq!(executor.copied_generation(), 0);
+    }
+
+    #[test]
+    fn batched_duplicate_step_and_batch_copy_nothing() {
+        let source = source_with_extents(3);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        executor.apply_batch(first.clone(), &mut target).unwrap();
+        // A re-delivered batch is acknowledged without re-copying.
+        assert_eq!(
+            executor.apply_batch(first, &mut target).unwrap(),
+            BatchOutcome::InProgress {
+                copied_extents: 0,
+                next_index: 1
+            }
+        );
+        let last = batched.next_batch(&source).unwrap().unwrap();
+        assert!(matches!(
+            executor.apply_batch(last, &mut target).unwrap(),
+            BatchOutcome::Completed(_)
+        ));
+
+        // The target goes live; a duplicate delivery of the completed
+        // step prepares to one empty batch and copies nothing.
+        target.write(0, &[7; 8]).unwrap();
+        let live_generation = target.generation();
+        let mut duplicate = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        assert_eq!(duplicate.total_extents(), 0);
+        let batch = duplicate.next_batch(&source).unwrap().unwrap();
+        assert_eq!(batch.copied_extents(), 0);
+        assert!(batch.is_last());
+        match executor.apply_batch(batch, &mut target).unwrap() {
+            BatchOutcome::Duplicate(outcome) => {
+                assert_eq!(outcome.copied_extents, 0);
+                assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
+            }
+            other => panic!("unexpected batch outcome: {other:?}"),
+        }
+        assert_eq!(target.read(0, 8).unwrap(), vec![7; 8]);
+        assert_eq!(target.generation(), live_generation);
+    }
+
+    #[test]
+    fn batched_out_of_order_and_interleaved_steps_are_refused() {
+        let mut source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        let second = batched.next_batch(&source).unwrap().unwrap();
+        // Skipping the first batch installs nothing.
+        assert_eq!(
+            executor.apply_batch(second.clone(), &mut target),
+            Err(CopyError::BatchOutOfOrder {
+                expected: 0,
+                got: 1
+            })
+        );
+        executor.apply_batch(first, &mut target).unwrap();
+
+        // While round 1 is in flight, another step's batch (and a
+        // one-call copy) cannot interleave with it.
+        source.write(40, &[9; 8]).unwrap();
+        let mut other = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 2 }, &source, 2)
+            .unwrap();
+        let other_first = other.next_batch(&source).unwrap().unwrap();
+        assert_eq!(
+            executor.apply_batch(other_first, &mut target),
+            Err(CopyError::BatchedCopyInFlight {
+                step: CopyStep::Delta { round: 1 }
+            })
+        );
+        assert_eq!(
+            executor.execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target),
+            Err(CopyError::BatchedCopyInFlight {
+                step: CopyStep::Delta { round: 1 }
+            })
+        );
+
+        // The in-flight step still finishes normally afterwards.
+        executor.apply_batch(second, &mut target).unwrap();
+        let last = batched.next_batch(&source).unwrap().unwrap();
+        assert!(matches!(
+            executor.apply_batch(last, &mut target).unwrap(),
+            BatchOutcome::Completed(_)
+        ));
+        assert_eq!(target.read(0, 40).unwrap(), source.read(0, 40).unwrap());
+    }
+
+    #[test]
+    fn batched_stale_snapshot_does_not_overwrite_newer_target() {
+        let mut source = store();
+        source.write(0, &[1; 16]).unwrap(); // generation 1
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut stale = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 1)
+            .unwrap();
+        source.write(0, &[2; 8]).unwrap(); // generation 2
+        executor
+            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .unwrap();
+        assert_eq!(target.read(0, 8).unwrap(), vec![2; 8]);
+
+        // The delayed batched round 1 lands now: ack stale, no overwrite.
+        let batch = stale.next_batch(&source).unwrap().unwrap();
+        match executor.apply_batch(batch, &mut target).unwrap() {
+            BatchOutcome::Stale(outcome) => {
+                assert_eq!(outcome.copied_extents, 0);
+                assert_eq!(outcome.copied_generation, 2);
+            }
+            other => panic!("unexpected batch outcome: {other:?}"),
+        }
+        assert_eq!(target.read(0, 8).unwrap(), vec![2; 8]);
+        assert_eq!(target.generation(), 2);
+    }
+
+    #[test]
+    fn execute_batched_default_bound_and_zero_batch_size() {
+        // More extents than the default bound, copied in one call.
+        let n = DEFAULT_BATCH_EXTENTS + 3;
+        let source = source_with_extents(n);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let outcome = executor
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        assert_eq!(outcome.copied_extents, n);
+        assert_eq!(
+            target.read(0, n * 8).unwrap(),
+            source.read(0, n * 8).unwrap()
+        );
+
+        // A zero batch size is clamped to one extent per batch.
+        let source = source_with_extents(3);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 0)
+            .unwrap();
+        assert_eq!(batched.batch_extents(), 1);
+        let mut sizes = Vec::new();
+        while let Some(batch) = batched.next_batch(&source).unwrap() {
+            sizes.push(batch.copied_extents());
+            executor.apply_batch(batch, &mut target).unwrap();
+        }
+        assert_eq!(sizes, vec![1, 1, 1]);
+        assert_eq!(target.read(0, 24).unwrap(), source.read(0, 24).unwrap());
+
+        // An empty dirty set still completes the step and moves the
+        // generation via a single empty final batch.
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap();
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        executor
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        source.write(8, &[2; 8]).unwrap();
+        // Round 2 copies the new extent; the final delta then has
+        // nothing dirty but must still complete.
+        executor
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .unwrap();
+        let outcome = executor
+            .execute_batched(Stage1Command::CopyFinalDelta, &source, &mut target)
+            .unwrap();
+        assert_eq!(outcome.event, Stage1Event::FinalDeltaCopied);
+        assert_eq!(outcome.copied_extents, 0);
+        assert_eq!(outcome.copied_generation, source.generation());
+    }
+    #[test]
+    fn batched_refreshed_dirty_count_includes_writes_during_shipping() {
+        let mut source = source_with_extents(3);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        executor.apply_batch(first, &mut target).unwrap();
+        // Source writes a new extent while batches are in flight.
+        source.write(24, &[9; 8]).unwrap();
+        batched.refresh_dirty_extents(&source);
+        let last = batched.next_batch(&source).unwrap().unwrap();
+        match executor.apply_batch(last, &mut target).unwrap() {
+            BatchOutcome::Completed(outcome) => {
+                assert_eq!(
+                    outcome.event,
+                    Stage1Event::DeltaCopied {
+                        round: 1,
+                        dirty_extents: 1
+                    }
+                );
+            }
+            other => panic!("unexpected batch outcome: {other:?}"),
+        }
+        // The next round copies exactly that extent.
+        let outcome = executor
+            .execute_batched_with_batch_size(
+                Stage1Command::CopyDelta { round: 2 },
+                &source,
+                &mut target,
+                2,
+            )
+            .unwrap();
+        assert_eq!(outcome.copied_extents, 1);
+        assert_eq!(target.read(0, 32).unwrap(), source.read(0, 32).unwrap());
     }
 }

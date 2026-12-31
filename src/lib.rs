@@ -13,7 +13,8 @@ pub mod migration;
 pub mod orchestration;
 
 pub use executor::{
-    CopyDisposition, CopyError, CopyOutcome, CopyStep, PreparedCopy, Stage1CopyExecutor,
+    BatchOutcome, BatchedCopy, CopyBatch, CopyDisposition, CopyError, CopyOutcome, CopyStep,
+    PreparedCopy, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS,
 };
 pub use migration::{
     AbortReason, Stage1Command, Stage1Config, Stage1Event, Stage1Migration, Stage1State,
