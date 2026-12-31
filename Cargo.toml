@@ -4,3 +4,6 @@ version = "0.0.0"
 edition = "2021"
 description = "Live migration of Pods: volume pre-copy, readiness-linked moves, checkpoint/restore PoC (Phase 2/3)."
 publish = false
+
+[dependencies]
+fleetr-volume = { git = "https://github.com/fleetr-project/fleetr-volume", branch = "main" }
