@@ -202,9 +202,10 @@ impl Default for Stage1Config {
     fn default() -> Self {
         // Fixed defaults (8 rounds, 16 extents): the fallback when no
         // measurement tracker has enough copy-round samples to derive
-        // tuning (see crate::measurement). shortcut: no agent/ctl wiring
-        // feeds a tracker from a real executor yet, so shipped callers
-        // still land here.
+        // tuning (see crate::measurement). shortcut: the executor can
+        // feed a tracker through its timed entry points, but no
+        // agent/ctl shell wiring constructs it with one or supplies
+        // round times yet, so shipped callers still land here.
         Self::new(8, 16)
     }
 }
@@ -514,9 +515,10 @@ impl Default for Stage2Config {
     fn default() -> Self {
         // Fixed 30 s drain budget: the fallback when no measurement
         // tracker has enough connection-lifetime samples to derive one
-        // (see crate::measurement). shortcut: no agent/ctl wiring feeds
-        // a tracker from a real executor yet, so shipped callers still
-        // land here.
+        // (see crate::measurement). shortcut: the executor feeds only
+        // copy-round samples; no agent/ctl wiring records connection
+        // lifetimes into a tracker yet, so shipped callers still land
+        // here.
         Self::new(30_000)
     }
 }
