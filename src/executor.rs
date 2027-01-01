@@ -71,9 +71,11 @@
 //!   step completed, so the live copy's remaining batches still
 //!   install.
 //!
-//! shortcut: the one-call [`PreparedCopy`] form still materialises every
-//! dirty extent payload in memory; callers with large dirty sets should
-//! use the batched form, and revisit removing the one-call form once the
+//! shortcut: the one-call [`PreparedCopy`] form materialises every dirty
+//! extent payload in memory, so it is bounded by
+//! [`MAX_ONE_CALL_EXTENTS`] and refuses larger dirty sets with
+//! [`CopyError::DirtySetTooLarge`]; callers above the cap use the
+//! batched form. Revisit removing the one-call form entirely once the
 //! integration binary's transport ships batches. Executor state (copied
 //! generation, completed steps, in-flight batch position) is likewise
 //! in-memory only; revisit when the controller persists migration state,
@@ -173,6 +175,17 @@ impl PreparedCopy {
 /// default 1 MiB extent size this bounds materialised payloads to about
 /// 16 MiB per batch.
 pub const DEFAULT_BATCH_EXTENTS: usize = 16;
+
+/// Maximum dirty extents the one-call [`PreparedCopy`] form will
+/// materialise: four default batches' worth, so at the default 1 MiB
+/// extent size a prepared copy carries at most about 64 MiB of payloads
+/// (four times the batched form's per-batch bound). The one-call form
+/// is a convenience for small dirty sets; above this cap
+/// [`Stage1CopyExecutor::prepare`] refuses with
+/// [`CopyError::DirtySetTooLarge`] before reading any payload, and the
+/// batched form ([`Stage1CopyExecutor::prepare_batched`]) — which
+/// materialises at most one batch at a time — is the way to copy.
+pub const MAX_ONE_CALL_EXTENTS: usize = DEFAULT_BATCH_EXTENTS * 4;
 
 /// A batched copy step being pulled from the source, one batch at a time.
 ///
@@ -487,6 +500,13 @@ pub enum CopyError {
         expected_total_extents: usize,
         applied_extents: usize,
     },
+    /// The dirty set is above [`MAX_ONE_CALL_EXTENTS`], so the one-call
+    /// [`PreparedCopy`] form refuses to materialise it; nothing was
+    /// read. Copy the step with the batched form
+    /// ([`Stage1CopyExecutor::prepare_batched`] /
+    /// [`Stage1CopyExecutor::execute_batched`]) instead, which bounds
+    /// materialised payloads to one batch at a time.
+    DirtySetTooLarge { dirty_extents: usize, cap: usize },
     /// Another batched copy step is already in flight on this executor,
     /// so this step cannot start (or be applied one-call) until it
     /// finishes or is abandoned with
@@ -531,6 +551,13 @@ impl fmt::Display for CopyError {
             } => write!(
                 f,
                 "copy batch total mismatch: final batch accounts for                  {applied_extents} of {expected_total_extents} extents"
+            ),
+            CopyError::DirtySetTooLarge {
+                dirty_extents,
+                cap,
+            } => write!(
+                f,
+                "dirty set too large for the one-call copy form:                  {dirty_extents} dirty extents, cap {cap}; use the batched                  copy form"
             ),
             CopyError::BatchedCopyInFlight { step } => {
                 write!(f, "batched copy already in flight: {step:?}")
@@ -594,9 +621,17 @@ impl Stage1CopyExecutor {
     /// Read one copy step out of `source`: snapshot its generation and
     /// collect exactly the extents dirtied since the copied generation.
     ///
-    /// A duplicate step reads nothing and prepares an empty copy. A read
-    /// failure (for example a corrupt dirty extent) is an error and
-    /// prepares nothing, so the target is never partially updated.
+    /// A duplicate step reads nothing and prepares an empty copy,
+    /// whatever the dirty set size: acknowledging it must not depend on
+    /// the source. A stale step (snapshot generation already older than
+    /// the copied generation) likewise prepares an empty copy without
+    /// reading payloads, as in the batched form, since applying it only
+    /// acknowledges. Any other step whose dirty set is above
+    /// [`MAX_ONE_CALL_EXTENTS`] is refused with
+    /// [`CopyError::DirtySetTooLarge`] before any payload is read; use
+    /// [`Self::prepare_batched`] for those. A read failure (for example
+    /// a corrupt dirty extent) is an error and prepares nothing, so the
+    /// target is never partially updated.
     pub fn prepare<B: Backend>(
         &self,
         step: CopyStep,
@@ -614,8 +649,28 @@ impl Stage1CopyExecutor {
             });
         }
         let snapshot_generation = source.generation();
-        let mut extents = Vec::new();
-        for id in source.dirty_since(self.copied_generation) {
+        if snapshot_generation < self.copied_generation {
+            // Stale: applying this copy only acknowledges, so carry no
+            // payloads (and read none), exactly as the batched form.
+            return Ok(PreparedCopy {
+                step,
+                snapshot_generation,
+                dirty_extents: source.dirty_since(snapshot_generation).len() as u64,
+                extent_size: source.extent_size(),
+                size: source.size(),
+                extents: Vec::new(),
+                duplicate: false,
+            });
+        }
+        let ids = source.dirty_since(self.copied_generation);
+        if ids.len() > MAX_ONE_CALL_EXTENTS {
+            return Err(CopyError::DirtySetTooLarge {
+                dirty_extents: ids.len(),
+                cap: MAX_ONE_CALL_EXTENTS,
+            });
+        }
+        let mut extents = Vec::with_capacity(ids.len());
+        for id in ids {
             extents.push((id, source.read_extent(id)?));
         }
         // Extents dirtied after the snapshot are what a next round would
@@ -1916,5 +1971,123 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.copied_extents, 1);
         assert_eq!(target.read(0, 32).unwrap(), source.read(0, 32).unwrap());
+    }
+
+    #[test]
+    fn one_call_prepare_at_the_cap_succeeds() {
+        let source = source_with_extents(MAX_ONE_CALL_EXTENTS);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let prepared = executor
+            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .unwrap();
+        assert_eq!(prepared.copied_extents(), MAX_ONE_CALL_EXTENTS);
+        let outcome = executor.apply(prepared, &mut target).unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+        assert_eq!(outcome.copied_extents, MAX_ONE_CALL_EXTENTS);
+        let bytes = MAX_ONE_CALL_EXTENTS * 8;
+        assert_eq!(
+            target.read(0, bytes).unwrap(),
+            source.read(0, bytes).unwrap()
+        );
+    }
+
+    #[test]
+    fn one_call_prepare_above_the_cap_refuses_without_reading() {
+        let mut source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+        // Corrupt a dirty extent: any payload read would fail with
+        // Corrupt, so getting DirtySetTooLarge proves nothing was read.
+        source.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let err = executor
+            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CopyError::DirtySetTooLarge {
+                dirty_extents: MAX_ONE_CALL_EXTENTS + 1,
+                cap: MAX_ONE_CALL_EXTENTS,
+            }
+        );
+        assert!(err.to_string().contains("batched"), "{err}");
+        // execute (prepare + apply) refuses the same way, and neither
+        // the target nor the executor moved, so the step is not
+        // completed and can still be copied batched once repaired.
+        assert_eq!(
+            executor
+                .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+                .unwrap_err(),
+            err
+        );
+        assert_eq!(target.generation(), 0);
+        assert_eq!(executor.copied_generation(), 0);
+        source.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let outcome = executor
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        assert_eq!(outcome.copied_extents, MAX_ONE_CALL_EXTENTS + 1);
+    }
+
+    #[test]
+    fn duplicate_step_above_the_cap_still_acknowledges() {
+        let mut source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        executor
+            .execute_batched(Stage1Command::CopyFinalDelta, &source, &mut target)
+            .unwrap();
+        // Dirty a fresh above-cap set after the final delta: a delayed
+        // duplicate must still ack without depending on the source.
+        for i in 0..=MAX_ONE_CALL_EXTENTS {
+            source.write((i * 8) as u64, &[0xAB; 8]).unwrap();
+        }
+        let prepared = executor
+            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .unwrap();
+        assert_eq!(prepared.copied_extents(), 0);
+        let outcome = executor.apply(prepared, &mut target).unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
+        assert_eq!(outcome.copied_extents, 0);
+    }
+
+    #[test]
+    fn batched_copy_above_the_cap_copies_every_extent() {
+        let source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let outcome = executor
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+        assert_eq!(outcome.copied_extents, MAX_ONE_CALL_EXTENTS + 1);
+        assert_eq!(outcome.copied_generation, source.generation());
+        let bytes = (MAX_ONE_CALL_EXTENTS + 1) * 8;
+        assert_eq!(
+            target.read(0, bytes).unwrap(),
+            source.read(0, bytes).unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_step_above_the_cap_acknowledges_without_reading() {
+        // Advance the copied generation past a second source's snapshot,
+        // whose dirty set is above the cap and corrupt: preparing the
+        // stale step must ack without reading or refusing on size.
+        let mut source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let newer = source_with_extents(MAX_ONE_CALL_EXTENTS + 2);
+        executor
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &newer, &mut target)
+            .unwrap();
+        source.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
+        let prepared = executor
+            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .unwrap();
+        assert_eq!(prepared.copied_extents(), 0);
+        let outcome = executor.apply(prepared, &mut target).unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Stale);
+        assert_eq!(outcome.copied_extents, 0);
     }
 }
