@@ -3,18 +3,21 @@
 //! This crate holds the sans-IO planners for migration stages 1
 //! (volume pre-copy with a fenced cutover) and 2 (readiness-linked move),
 //! the stage-1 copy executor adapter over fleetr-volume dirty tracking,
-//! the measurement tracker that derives stage-1/stage-2 tuning from
+//! the writer-epoch fencing gate that rejects stale-epoch writes after
+//! a fence, the measurement tracker that derives stage-1/stage-2 tuning from
 //! observed copy rounds and connection lifetimes,
 //! plus the checkpoint/restore orchestration that composes pre-copy,
 //! checkpoint, transfer, restore, readiness-linked endpoint switch, and
 //! source teardown with rollback before cutover. See
 //! `docs/live-migration.md` for the design and failure semantics.
 
+pub mod epoch;
 pub mod executor;
 pub mod measurement;
 pub mod migration;
 pub mod orchestration;
 
+pub use epoch::{EpochGateError, WriteRejection, WriterEpochGate, WriterEpochSnapshot};
 pub use executor::{
     BatchOutcome, BatchedCopy, CopyBatch, CopyDisposition, CopyError, CopyOutcome, CopyStep,
     ExecutorSnapshotError, PreparedCopy, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS,
