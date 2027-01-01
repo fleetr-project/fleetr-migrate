@@ -229,11 +229,11 @@ impl MeasurementTracker {
             // Smallest budget whose threshold covers the mean re-dirtying.
             // The +1 ms guards the flooring in from_measurements, so the
             // derived threshold really reaches mean_dirty_extents.
-            let needed_ms = mean_dirty_extents
+            let needed_ms = (mean_dirty_extents
                 .saturating_mul(extent)
                 .saturating_mul(1_000)
-                / bandwidth as u128
-                + 1;
+                / bandwidth as u128)
+                .saturating_add(1);
             let cap_ms =
                 target_downtime_budget_ms as u128 * Self::MAX_DOWNTIME_BUDGET_MULTIPLIER as u128;
             u64::try_from(needed_ms.min(cap_ms)).unwrap_or(u64::MAX)
@@ -469,6 +469,24 @@ mod tests {
         assert_eq!(
             tracker.stage2_config().drain_timeout_ms(),
             Stage2Config::MAX_DERIVED_DRAIN_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn low_bandwidth_huge_dirty_saturates_needed_budget() {
+        // Bandwidth derives to 1 byte/s while the mean re-dirtying times
+        // the latest extent size saturates u128: the guard millisecond
+        // after the division must saturate too, not overflow (panic in
+        // debug, wrap to a 0 ms budget in release). The derived budget
+        // must land on the 4x cap.
+        let mut tracker = MeasurementTracker::new();
+        assert!(tracker.record_copy_round(round(1 << 55, u64::MAX, 1, 0, u64::MAX - 1)));
+        assert!(tracker.record_copy_round(round(0, u64::MAX, u64::MAX, 0, 1)));
+        assert_eq!(tracker.copy_bandwidth_bytes_per_sec(), Some(1));
+        let measurements = tracker.stage1_measurements(100).unwrap();
+        assert_eq!(
+            measurements.downtime_budget_ms,
+            100 * MeasurementTracker::MAX_DOWNTIME_BUDGET_MULTIPLIER
         );
     }
 
