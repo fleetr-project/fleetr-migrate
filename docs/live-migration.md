@@ -275,12 +275,17 @@ What that E2E does not prove, and what is still not wired:
   the shipped binary does not link it until agent/ctl wiring lands,
   and there is no `ctl` migration command and no agent executor
   driving these commands against real Nodes.
-- **Measured config derivation from a real executor.**
-  `Stage1Config::from_measurements` and
-  `Stage2Config::from_measurements` exist, but nothing measures dirty
-  rates, extent sizes, or connection lifetimes from a running executor
-  and feeds them in; the fixed defaults remain (the two `shortcut:`
-  comments in `src/migration.rs`).
+- **Measured config derivation fed by a real executor.** The crate now
+  has the measurement half: `MeasurementTracker` (src/measurement.rs)
+  records per-round copied/re-dirtied extent counts, extent sizes and
+  round durations, plus Service/Ingress connection lifetimes at cutover,
+  all in caller-supplied logical time, and derives
+  `Stage1Config`/`Stage2Config` through the existing
+  `from_measurements` constructors, falling back to the fixed defaults
+  exactly when samples are insufficient. What is still missing is the
+  wiring: no agent/ctl executor feeds a tracker from a running migration
+  yet, so shipped callers still use the fixed defaults (the two
+  `shortcut:` comments in `src/migration.rs` now record that gap).
 
 Hypothesis: the command/event shapes above are sufficient for the
 agent/ctl wiring; verify by driving a real checkpoint/restore between
