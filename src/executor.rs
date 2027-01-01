@@ -71,16 +71,32 @@
 //!   step completed, so the live copy's remaining batches still
 //!   install.
 //!
+//! Executor state (copied generation and completed steps) serializes
+//! to a versioned, deterministic snapshot
+//! ([`Stage1CopyExecutor::snapshot_state`]) and restores all-or-nothing
+//! ([`Stage1CopyExecutor::restore_state`]), so a restarted executor
+//! resumes dedupe instead of restarting it. An in-flight batched copy
+//! is deliberately not snapshotted and does not survive a restore: the
+//! step restarts from its first batch. Resuming mid-step would trust
+//! that the target still holds the intermediate batches' payloads,
+//! which the executor cannot verify (intermediate batches move neither
+//! the target generation nor any checksum it can check), so a target
+//! that lost them would complete with extents silently missing;
+//! restarting re-copies every batch, which converges to the same
+//! contents exactly as after [`Stage1CopyExecutor::reset_batched`],
+//! and the duplicate, stale-snapshot and target-divergence checks
+//! still guard every re-delivered batch.
+//!
 //! shortcut: the one-call [`PreparedCopy`] form materialises every dirty
 //! extent payload in memory, so it is bounded by
 //! [`MAX_ONE_CALL_EXTENTS`] and refuses larger dirty sets with
 //! [`CopyError::DirtySetTooLarge`]; callers above the cap use the
 //! batched form. Revisit removing the one-call form entirely once the
-//! integration binary's transport ships batches. Executor state (copied
-//! generation, completed steps, in-flight batch position) is likewise
-//! in-memory only; revisit when the controller persists migration state,
-//! since a restarted executor must resume dedupe rather than restart it
-//! (the target-divergence check still refuses to overwrite a target that
+//! integration binary's transport ships batches. The snapshot bytes are
+//! not persisted anywhere yet; the controller/integration wiring must
+//! store them durably and restore them before handling copy commands
+//! after a restart, or dedupe still restarts empty (the
+//! target-divergence check still refuses to overwrite a target that
 //! has moved on).
 
 use std::collections::BTreeSet;
@@ -574,6 +590,85 @@ impl From<VolumeError> for CopyError {
     }
 }
 
+/// Hard bound on the byte length of an executor state snapshot accepted
+/// by [`Stage1CopyExecutor::restore_state`], mirroring fleetr-agent's
+/// dedupe snapshot bound. A snapshot holds one 4-byte entry per
+/// completed pre-copy round, so 1 MiB covers roughly 262k rounds — far
+/// beyond any legitimate migration — while keeping a corrupt or hostile
+/// input from forcing a large allocation.
+pub const MAX_EXECUTOR_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+/// Magic header of an executor state snapshot: "FLCE" (fleetr copy
+/// executor).
+const EXECUTOR_SNAPSHOT_MAGIC: &[u8; 4] = b"FLCE";
+/// The only snapshot format version this build writes and reads.
+const EXECUTOR_SNAPSHOT_VERSION: u8 = 1;
+/// Header length: magic (4) + version (1) + flags (1) + copied
+/// generation (8, big-endian) + completed-round count (4, big-endian).
+const EXECUTOR_SNAPSHOT_HEADER_LEN: usize = 18;
+/// Flags bit: the final delta has completed. All other bits are
+/// reserved and must be zero in format v1.
+const EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE: u8 = 0b0000_0001;
+
+/// Why an executor state snapshot was rejected by
+/// [`Stage1CopyExecutor::restore_state`]. On any of these, the
+/// executor's state is unchanged: restore never partially applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutorSnapshotError {
+    /// Input longer than [`MAX_EXECUTOR_SNAPSHOT_BYTES`].
+    TooLarge {
+        /// Byte length of the rejected input.
+        len: usize,
+    },
+    /// Input does not start with the snapshot magic header.
+    BadMagic,
+    /// Snapshot format version this build does not understand.
+    UnsupportedVersion(u8),
+    /// Input ends before the header or a declared round entry is
+    /// complete.
+    Truncated,
+    /// Extra bytes after the last declared round entry.
+    TrailingBytes,
+    /// Reserved flag bits are set.
+    InvalidFlags(u8),
+    /// A completed-round entry is round 0 (planner rounds start at 1),
+    /// duplicated, or out of increasing order; a snapshot this executor
+    /// wrote never contains any of those.
+    InvalidRound(u32),
+}
+
+impl fmt::Display for ExecutorSnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExecutorSnapshotError::TooLarge { len } => write!(
+                f,
+                "executor snapshot of {len} bytes exceeds the \
+                 {MAX_EXECUTOR_SNAPSHOT_BYTES}-byte bound"
+            ),
+            ExecutorSnapshotError::BadMagic => {
+                write!(f, "executor snapshot has a bad magic header")
+            }
+            ExecutorSnapshotError::UnsupportedVersion(v) => {
+                write!(f, "unsupported executor snapshot version {v}")
+            }
+            ExecutorSnapshotError::Truncated => {
+                write!(f, "executor snapshot is truncated")
+            }
+            ExecutorSnapshotError::TrailingBytes => {
+                write!(f, "executor snapshot has trailing bytes")
+            }
+            ExecutorSnapshotError::InvalidFlags(flags) => {
+                write!(f, "executor snapshot has invalid flags {flags:#04x}")
+            }
+            ExecutorSnapshotError::InvalidRound(round) => {
+                write!(f, "executor snapshot has invalid completed round {round}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExecutorSnapshotError {}
+
 /// Copy executor for one stage-1 migration: tracks the generation copied
 /// to the target and which steps have been acknowledged.
 /// A batched copy step whose intermediate batches have started applying:
@@ -605,6 +700,121 @@ impl Stage1CopyExecutor {
     /// Generation the target copy is at (0 before any copy applies).
     pub fn copied_generation(&self) -> u64 {
         self.copied_generation
+    }
+
+    /// Serialize the executor state (copied generation, completed
+    /// pre-copy rounds, final-delta completion) to the versioned
+    /// snapshot format. Deterministic: the same state always snapshots
+    /// to the same bytes (completed rounds are written in increasing
+    /// order), and restoring then re-snapshotting is byte-identical.
+    ///
+    /// An in-flight batched copy is not included: after a restore the
+    /// step restarts from its first batch rather than resuming
+    /// mid-step (see the module docs for why resuming is unsafe).
+    ///
+    /// Format v1: magic `FLCE`, version byte, flags byte (bit 0: final
+    /// delta done; other bits reserved, zero), copied generation (u64
+    /// big-endian), completed-round count (u32 big-endian), then each
+    /// completed round as a u32 big-endian in strictly increasing
+    /// order.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(EXECUTOR_SNAPSHOT_HEADER_LEN + self.completed_rounds.len() * 4);
+        out.extend_from_slice(EXECUTOR_SNAPSHOT_MAGIC);
+        out.push(EXECUTOR_SNAPSHOT_VERSION);
+        out.push(if self.final_delta_done {
+            EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE
+        } else {
+            0
+        });
+        out.extend_from_slice(&self.copied_generation.to_be_bytes());
+        out.extend_from_slice(&(self.completed_rounds.len() as u32).to_be_bytes());
+        for round in &self.completed_rounds {
+            out.extend_from_slice(&round.to_be_bytes());
+        }
+        out
+    }
+
+    /// Replace the executor state with the state in a snapshot written
+    /// by [`Self::snapshot_state`]. Intended for a fresh executor at
+    /// startup, before any copy command is handled, so a restarted
+    /// executor resumes dedupe: a re-delivered completed step
+    /// acknowledges without copying, exactly as before the restart.
+    ///
+    /// Any in-flight batched copy is abandoned (the step restarts from
+    /// its first batch when re-delivered; see the module docs). A
+    /// batch from the abandoned step delivered out of order is refused
+    /// with [`CopyError::BatchOutOfOrder`] expecting index 0, which
+    /// prompts the caller to retry the whole step.
+    ///
+    /// Restore is all-or-nothing: the snapshot is fully validated
+    /// (magic, version, flags, exact length, strictly increasing
+    /// non-zero rounds, hard byte cap) before any state changes, so a
+    /// corrupt, truncated or oversized snapshot leaves this executor
+    /// unchanged and returns a typed [`ExecutorSnapshotError`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), ExecutorSnapshotError> {
+        if bytes.len() > MAX_EXECUTOR_SNAPSHOT_BYTES {
+            return Err(ExecutorSnapshotError::TooLarge { len: bytes.len() });
+        }
+        if bytes.len() < EXECUTOR_SNAPSHOT_HEADER_LEN {
+            // Too short for a header; if it does not even start with
+            // the magic it is not a snapshot at all.
+            return Err(if bytes.starts_with(EXECUTOR_SNAPSHOT_MAGIC) {
+                ExecutorSnapshotError::Truncated
+            } else {
+                ExecutorSnapshotError::BadMagic
+            });
+        }
+        if &bytes[..4] != EXECUTOR_SNAPSHOT_MAGIC {
+            return Err(ExecutorSnapshotError::BadMagic);
+        }
+        let version = bytes[4];
+        if version != EXECUTOR_SNAPSHOT_VERSION {
+            return Err(ExecutorSnapshotError::UnsupportedVersion(version));
+        }
+        let flags = bytes[5];
+        if flags & !EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE != 0 {
+            return Err(ExecutorSnapshotError::InvalidFlags(flags));
+        }
+        let copied_generation = u64::from_be_bytes(bytes[6..14].try_into().expect("8 bytes"));
+        let count = u32::from_be_bytes(bytes[14..18].try_into().expect("4 bytes")) as usize;
+        // The declared count must account for the input exactly; it is
+        // not trusted for allocation until the length check passes, so
+        // an oversized count fails here without allocating.
+        let Some(expected_len) = count
+            .checked_mul(4)
+            .and_then(|entries| EXECUTOR_SNAPSHOT_HEADER_LEN.checked_add(entries))
+        else {
+            // A count that overflows the length arithmetic declares
+            // more entries than any capped input can hold.
+            return Err(ExecutorSnapshotError::Truncated);
+        };
+        if bytes.len() < expected_len {
+            return Err(ExecutorSnapshotError::Truncated);
+        }
+        if bytes.len() > expected_len {
+            return Err(ExecutorSnapshotError::TrailingBytes);
+        }
+        // Parse into fresh state first; assign only on full success so
+        // a corrupt snapshot never partially applies.
+        let mut completed_rounds = BTreeSet::new();
+        let mut previous = 0u32;
+        for chunk in bytes[EXECUTOR_SNAPSHOT_HEADER_LEN..].as_chunks::<4>().0 {
+            let round = u32::from_be_bytes(*chunk);
+            // Planner rounds start at 1 and the writer emits them in
+            // strictly increasing (set) order, so round 0, a duplicate
+            // or a decrease is corruption, not a state to resume.
+            if round <= previous {
+                return Err(ExecutorSnapshotError::InvalidRound(round));
+            }
+            previous = round;
+            completed_rounds.insert(round);
+        }
+        self.copied_generation = copied_generation;
+        self.completed_rounds = completed_rounds;
+        self.final_delta_done = flags & EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE != 0;
+        self.in_flight = None;
+        Ok(())
     }
 
     fn is_duplicate(&self, step: CopyStep) -> bool {
@@ -2089,5 +2299,225 @@ mod tests {
         let outcome = executor.apply(prepared, &mut target).unwrap();
         assert_eq!(outcome.disposition, CopyDisposition::Stale);
         assert_eq!(outcome.copied_extents, 0);
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_completed_step_dedupe() {
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap(); // generation 1
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        executor
+            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        source.write(0, &[2; 8]).unwrap(); // generation 2
+        executor
+            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .unwrap();
+
+        // Deterministic: the same state snapshots to the same bytes.
+        let snapshot = executor.snapshot_state();
+        assert_eq!(snapshot, executor.snapshot_state());
+
+        // A restarted executor restored from the snapshot resumes
+        // dedupe: re-delivered completed rounds acknowledge without
+        // copying, even over a target that has since gone live.
+        let mut restarted = Stage1CopyExecutor::new();
+        restarted.restore_state(&snapshot).unwrap();
+        assert_eq!(restarted.copied_generation(), 2);
+        assert_eq!(restarted.snapshot_state(), snapshot);
+        target.write(0, &[7; 8]).unwrap();
+        for round in [1, 2] {
+            let outcome = restarted
+                .execute(Stage1Command::CopyDelta { round }, &source, &mut target)
+                .unwrap();
+            assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
+            assert_eq!(outcome.copied_extents, 0);
+            assert_eq!(target.read(0, 8).unwrap(), vec![7; 8]);
+        }
+
+        // Final-delta completion survives too: after it, any delta is a
+        // delayed duplicate.
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap();
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        executor
+            .execute(Stage1Command::CopyFinalDelta, &source, &mut target)
+            .unwrap();
+        let mut restarted = Stage1CopyExecutor::new();
+        restarted.restore_state(&executor.snapshot_state()).unwrap();
+        target.write(0, &[7; 8]).unwrap();
+        for command in [
+            Stage1Command::CopyFinalDelta,
+            Stage1Command::CopyDelta { round: 9 },
+        ] {
+            let outcome = restarted.execute(command, &source, &mut target).unwrap();
+            assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
+            assert_eq!(target.read(0, 8).unwrap(), vec![7; 8]);
+        }
+
+        // The empty state round-trips as well.
+        let mut restarted = Stage1CopyExecutor::new();
+        restarted
+            .restore_state(&Stage1CopyExecutor::new().snapshot_state())
+            .unwrap();
+        assert_eq!(restarted.copied_generation(), 0);
+    }
+
+    #[test]
+    fn corrupt_snapshots_are_rejected_without_mutating_state() {
+        // A valid snapshot with two completed rounds to mutate.
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap();
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        executor
+            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        source.write(0, &[2; 8]).unwrap();
+        executor
+            .execute(Stage1Command::CopyDelta { round: 3 }, &source, &mut target)
+            .unwrap();
+        let valid = executor.snapshot_state();
+        let header = EXECUTOR_SNAPSHOT_HEADER_LEN;
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        let mut bad_version = valid.clone();
+        bad_version[4] = EXECUTOR_SNAPSHOT_VERSION + 1;
+        let mut bad_flags = valid.clone();
+        bad_flags[5] = 0b1000_0000;
+        let mut huge_count = valid.clone();
+        huge_count[14..18].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut round_zero = valid.clone();
+        round_zero[header..header + 4].copy_from_slice(&0u32.to_be_bytes());
+        let mut duplicate_round = valid.clone();
+        duplicate_round[header + 4..header + 8].copy_from_slice(&valid[header..header + 4]);
+        let mut out_of_order = valid.clone();
+        out_of_order[header..header + 4].copy_from_slice(&valid[header + 4..header + 8]);
+        out_of_order[header + 4..header + 8].copy_from_slice(&valid[header..header + 4]);
+        let mut trailing = valid.clone();
+        trailing.push(0);
+
+        let cases: Vec<(Vec<u8>, ExecutorSnapshotError)> = vec![
+            (
+                vec![0; MAX_EXECUTOR_SNAPSHOT_BYTES + 1],
+                ExecutorSnapshotError::TooLarge {
+                    len: MAX_EXECUTOR_SNAPSHOT_BYTES + 1,
+                },
+            ),
+            (Vec::new(), ExecutorSnapshotError::BadMagic),
+            (bad_magic, ExecutorSnapshotError::BadMagic),
+            (
+                valid[..header - 1].to_vec(),
+                ExecutorSnapshotError::Truncated,
+            ),
+            (
+                valid[..valid.len() - 1].to_vec(),
+                ExecutorSnapshotError::Truncated,
+            ),
+            (huge_count, ExecutorSnapshotError::Truncated),
+            (trailing, ExecutorSnapshotError::TrailingBytes),
+            (
+                bad_version,
+                ExecutorSnapshotError::UnsupportedVersion(EXECUTOR_SNAPSHOT_VERSION + 1),
+            ),
+            (bad_flags, ExecutorSnapshotError::InvalidFlags(0b1000_0000)),
+            (round_zero, ExecutorSnapshotError::InvalidRound(0)),
+            (duplicate_round, ExecutorSnapshotError::InvalidRound(1)),
+            (out_of_order, ExecutorSnapshotError::InvalidRound(1)),
+        ];
+
+        // The victim holds different state (round 1 at generation 1);
+        // no rejected snapshot may disturb it.
+        let mut victim = Stage1CopyExecutor::new();
+        let mut victim_target = store();
+        let mut victim_source = store();
+        victim_source.write(0, &[1; 8]).unwrap();
+        victim
+            .execute(
+                Stage1Command::CopyDelta { round: 1 },
+                &victim_source,
+                &mut victim_target,
+            )
+            .unwrap();
+        let before = victim.snapshot_state();
+        for (bytes, expected) in cases {
+            assert_eq!(victim.restore_state(&bytes), Err(expected));
+            assert_eq!(victim.snapshot_state(), before);
+            assert_eq!(victim.copied_generation(), 1);
+        }
+    }
+
+    #[test]
+    fn in_flight_batched_copy_restarts_from_first_batch_after_restore() {
+        let source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        assert!(matches!(
+            executor.apply_batch(first, &mut target).unwrap(),
+            BatchOutcome::InProgress { next_index: 1, .. }
+        ));
+        let second = batched.next_batch(&source).unwrap().unwrap();
+
+        // Snapshot mid-flight and restore into a restarted executor:
+        // the in-flight position does not survive, so the next batch
+        // of the old delivery is refused expecting index 0 rather than
+        // resumed — resuming would trust the target still holds the
+        // first batch's payloads, which cannot be verified.
+        let snapshot = executor.snapshot_state();
+        let mut restarted = Stage1CopyExecutor::new();
+        restarted.restore_state(&snapshot).unwrap();
+        assert_eq!(
+            restarted.apply_batch(second, &mut target),
+            Err(CopyError::BatchOutOfOrder {
+                expected: 0,
+                got: 1
+            })
+        );
+
+        // Retrying the whole step re-copies every batch and converges,
+        // even onto a target that lost the intermediate payloads
+        // entirely (a fresh store), where a resumed position would
+        // have completed with the first batch's extents missing.
+        let mut fresh_target = store();
+        let outcome = restarted
+            .execute_batched_with_batch_size(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut fresh_target,
+                2,
+            )
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Applied);
+        assert_eq!(outcome.copied_extents, 5);
+        assert_eq!(
+            fresh_target.read(0, 40).unwrap(),
+            source.read(0, 40).unwrap()
+        );
+
+        // Restoring over an executor with a batched copy in flight
+        // abandons that position too.
+        let mut executor = Stage1CopyExecutor::new();
+        let mut target = store();
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        executor.apply_batch(first, &mut target).unwrap();
+        let second = batched.next_batch(&source).unwrap().unwrap();
+        executor.restore_state(&snapshot).unwrap();
+        assert_eq!(
+            executor.apply_batch(second, &mut target),
+            Err(CopyError::BatchOutOfOrder {
+                expected: 0,
+                got: 1
+            })
+        );
     }
 }

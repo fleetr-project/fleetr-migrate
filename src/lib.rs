@@ -14,7 +14,8 @@ pub mod orchestration;
 
 pub use executor::{
     BatchOutcome, BatchedCopy, CopyBatch, CopyDisposition, CopyError, CopyOutcome, CopyStep,
-    PreparedCopy, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS, MAX_ONE_CALL_EXTENTS,
+    ExecutorSnapshotError, PreparedCopy, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS,
+    MAX_EXECUTOR_SNAPSHOT_BYTES, MAX_ONE_CALL_EXTENTS,
 };
 pub use migration::{
     AbortReason, Stage1Command, Stage1Config, Stage1Event, Stage1Migration, Stage1State,
