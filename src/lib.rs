@@ -20,8 +20,7 @@ pub mod orchestration;
 pub use epoch::{EpochGateError, WriteRejection, WriterEpochGate, WriterEpochSnapshot};
 pub use executor::{
     BatchOutcome, BatchedCopy, CopyBatch, CopyDisposition, CopyError, CopyOutcome, CopyStep,
-    ExecutorSnapshotError, PreparedCopy, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS,
-    MAX_EXECUTOR_SNAPSHOT_BYTES, MAX_ONE_CALL_EXTENTS,
+    ExecutorSnapshotError, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS, MAX_EXECUTOR_SNAPSHOT_BYTES,
 };
 pub use measurement::{CopyRoundSample, MeasurementTracker};
 pub use migration::{

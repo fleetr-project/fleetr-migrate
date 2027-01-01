@@ -26,26 +26,23 @@
 //!   nor the executor's copied generation and is not marked completed, so
 //!   it can be retried.
 //!
-//! Copying is split into [`Stage1CopyExecutor::prepare`] (read the dirty
-//! extents out of the source) and [`Stage1CopyExecutor::apply`] (install
-//! them into the target) so a caller shipping extents between Nodes gets
-//! the dedupe and stale-snapshot checks at apply time, where delayed or
-//! reordered deliveries land. [`Stage1CopyExecutor::execute`] is the
-//! one-call form for a source and target in the same process.
-//!
-//! The batched form ([`Stage1CopyExecutor::prepare_batched`] /
-//! [`BatchedCopy::next_batch`] / [`Stage1CopyExecutor::apply_batch`], or
-//! [`Stage1CopyExecutor::execute_batched`] in-process) ships the same step
-//! in batches of at most a configured number of extents, so at most one
-//! batch of payloads is materialised at a time. It keeps the safety
-//! properties above at the same points:
+//! Copying is batched: [`Stage1CopyExecutor::prepare_batched`] records
+//! the dirty extents, [`BatchedCopy::next_batch`] reads them out of the
+//! source a batch at a time, and [`Stage1CopyExecutor::apply_batch`]
+//! installs each batch into the target, so a caller shipping extents
+//! between Nodes gets the dedupe and stale-snapshot checks at apply
+//! time, where delayed or reordered deliveries land.
+//! [`Stage1CopyExecutor::execute_batched`] is the in-process form for a
+//! source and target in the same process. Batches hold at most a
+//! configured number of extents, so at most one batch of payloads is
+//! materialised at a time, however large the dirty set. The safety
+//! properties above hold at these points:
 //!
 //! - Preparing a batched copy first reads (and discards) every dirty
 //!   extent, so a corrupt source extent fails the step before any batch
-//!   is handed out and before the target is touched — the same
-//!   all-or-nothing failure point as [`Stage1CopyExecutor::prepare`], at
-//!   the cost of reading each dirty extent twice. Only extent ids are
-//!   retained between batches, never payloads.
+//!   is handed out and before the target is touched — an all-or-nothing
+//!   failure point, at the cost of reading each dirty extent twice.
+//!   Only extent ids are retained between batches, never payloads.
 //! - Intermediate batches install payloads without moving the target
 //!   generation or size; only the final batch moves them to the snapshot
 //!   generation and marks the step completed. A failure mid-step (for
@@ -61,11 +58,9 @@
 //!   size partitions the extents differently, so it is refused rather
 //!   than interleaved, and the final batch must account for every
 //!   extent before the step completes.
-//! - The duplicate, stale-snapshot, extent-size and target-divergence
-//!   checks run exactly as in [`Stage1CopyExecutor::apply`]: duplicate
-//!   and stale steps acknowledge without copying, and every batch of a
-//!   live step re-checks extent size and target divergence before
-//!   installing. A duplicate or stale acknowledgement never disturbs a
+//! - Duplicate and stale steps acknowledge without copying, and every
+//!   batch of a live step re-checks extent size and target divergence
+//!   before installing. A duplicate or stale acknowledgement never disturbs a
 //!   batched copy in flight (which may be a newer delivery of the same
 //!   step): it neither clears the in-flight position nor marks the
 //!   step completed, so the live copy's remaining batches still
@@ -89,28 +84,20 @@
 //!
 //! An executor may own a [`MeasurementTracker`] (see
 //! [`Stage1CopyExecutor::with_tracker`]): the timed entry points
-//! ([`Stage1CopyExecutor::execute_timed`],
-//! [`Stage1CopyExecutor::execute_batched_timed`],
-//! [`Stage1CopyExecutor::apply_timed`],
+//! ([`Stage1CopyExecutor::execute_batched_timed`],
 //! [`Stage1CopyExecutor::apply_batch_timed`]) record one copy-round
 //! sample per completed pre-copy round from what the executor already
 //! observed, timed by caller-supplied logical milliseconds, so the
 //! derived next [`Stage1Config`](crate::Stage1Config) is reachable
 //! without the caller hand-recording rounds. Only a round that actually
-//! applied records: a failed, aborted (prepared or batched but never
-//! completed), duplicate, or stale step records nothing, and neither
-//! does the final delta (it is not a pre-copy round). The untimed entry
-//! points record nothing, since they carry no round times.
+//! applied records: a failed, aborted (prepared but never completed),
+//! duplicate, or stale step records nothing, and neither does the final
+//! delta (it is not a pre-copy round). The untimed entry points record
+//! nothing, since they carry no round times.
 //!
-//! shortcut: the one-call [`PreparedCopy`] form materialises every dirty
-//! extent payload in memory, so it is bounded by
-//! [`MAX_ONE_CALL_EXTENTS`] and refuses larger dirty sets with
-//! [`CopyError::DirtySetTooLarge`]; callers above the cap use the
-//! batched form. Revisit removing the one-call form entirely once the
-//! integration binary's transport ships batches. The snapshot bytes are
-//! not persisted anywhere yet; the controller/integration wiring must
-//! store them durably and restore them before handling copy commands
-//! after a restart, or dedupe still restarts empty (the
+//! shortcut: the snapshot bytes are not persisted anywhere yet; the
+//! controller/integration wiring must store them durably and restore
+//! them before handling copy commands after a restart, or dedupe still restarts empty (the
 //! target-divergence check still refuses to overwrite a target that
 //! has moved on).
 
@@ -154,70 +141,10 @@ impl CopyStep {
     }
 }
 
-/// A copy step read out of the source, ready to apply to the target.
-///
-/// A duplicate step (already acknowledged, or a delta after the final
-/// delta) prepares to an empty copy flagged `duplicate`, without reading
-/// the source at all: acknowledging it must not depend on the source still
-/// holding the old snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedCopy {
-    step: CopyStep,
-    snapshot_generation: u64,
-    dirty_extents: u64,
-    extent_size: u32,
-    size: u64,
-    extents: Vec<(ExtentId, Vec<u8>)>,
-    duplicate: bool,
-}
-
-impl PreparedCopy {
-    pub fn step(&self) -> CopyStep {
-        self.step
-    }
-
-    /// Source generation this copy snapshots.
-    pub fn snapshot_generation(&self) -> u64 {
-        self.snapshot_generation
-    }
-
-    /// Extents dirtied after the snapshot, as reported to the planner.
-    pub fn dirty_extents(&self) -> u64 {
-        self.dirty_extents
-    }
-
-    /// Number of extent payloads this copy carries.
-    pub fn copied_extents(&self) -> usize {
-        self.extents.len()
-    }
-
-    /// Re-read how many extents were dirtied after this copy's snapshot.
-    /// A caller that ships a prepared copy between Nodes calls this on the
-    /// source when the copy lands, so the reported dirty count includes
-    /// writes that happened while the copy was in flight; without it the
-    /// count is as of `prepare`.
-    pub fn refresh_dirty_extents<B: Backend>(&mut self, source: &ExtentStore<B>) {
-        if !self.duplicate {
-            self.dirty_extents = source.dirty_since(self.snapshot_generation).len() as u64;
-        }
-    }
-}
-
 /// Default number of extents per batch in the batched copy path. At the
 /// default 1 MiB extent size this bounds materialised payloads to about
 /// 16 MiB per batch.
 pub const DEFAULT_BATCH_EXTENTS: usize = 16;
-
-/// Maximum dirty extents the one-call [`PreparedCopy`] form will
-/// materialise: four default batches' worth, so at the default 1 MiB
-/// extent size a prepared copy carries at most about 64 MiB of payloads
-/// (four times the batched form's per-batch bound). The one-call form
-/// is a convenience for small dirty sets; above this cap
-/// [`Stage1CopyExecutor::prepare`] refuses with
-/// [`CopyError::DirtySetTooLarge`] before reading any payload, and the
-/// batched form ([`Stage1CopyExecutor::prepare_batched`]) — which
-/// materialises at most one batch at a time — is the way to copy.
-pub const MAX_ONE_CALL_EXTENTS: usize = DEFAULT_BATCH_EXTENTS * 4;
 
 /// A batched copy step being pulled from the source, one batch at a time.
 ///
@@ -275,10 +202,13 @@ impl BatchedCopy {
         self.ids.len() - self.cursor
     }
 
-    /// Re-read how many extents were dirtied after this copy's snapshot,
-    /// like [`PreparedCopy::refresh_dirty_extents`]. Batches pulled after
-    /// the refresh carry the new count; call it before pulling the final
-    /// batch for the count to reach the planner event.
+    /// Re-read how many extents were dirtied after this copy's snapshot.
+    /// A caller that ships a copy between Nodes calls this on the source
+    /// when the copy lands, so the reported dirty count includes writes
+    /// that happened while the copy was in flight; without it the count
+    /// is as of `prepare_batched`. Batches pulled after the refresh carry
+    /// the new count; call it before pulling the final batch for the
+    /// count to reach the planner event.
     pub fn refresh_dirty_extents<B: Backend>(&mut self, source: &ExtentStore<B>) {
         if !self.duplicate && !self.stale {
             self.dirty_extents = source.dirty_since(self.snapshot_generation).len() as u64;
@@ -398,7 +328,7 @@ impl CopyBatch {
     }
 
     /// Re-read how many extents were dirtied after this batch's snapshot,
-    /// like [`PreparedCopy::refresh_dirty_extents`].
+    /// as in [`BatchedCopy::refresh_dirty_extents`].
     pub fn refresh_dirty_extents<B: Backend>(&mut self, source: &ExtentStore<B>) {
         if !self.duplicate && !self.stale {
             self.dirty_extents = source.dirty_since(self.snapshot_generation).len() as u64;
@@ -532,16 +462,8 @@ pub enum CopyError {
         expected_total_extents: usize,
         applied_extents: usize,
     },
-    /// The dirty set is above [`MAX_ONE_CALL_EXTENTS`], so the one-call
-    /// [`PreparedCopy`] form refuses to materialise it; nothing was
-    /// read. Copy the step with the batched form
-    /// ([`Stage1CopyExecutor::prepare_batched`] /
-    /// [`Stage1CopyExecutor::execute_batched`]) instead, which bounds
-    /// materialised payloads to one batch at a time.
-    DirtySetTooLarge { dirty_extents: usize, cap: usize },
     /// Another batched copy step is already in flight on this executor,
-    /// so this step cannot start (or be applied one-call) until it
-    /// finishes or is abandoned with
+    /// so this step cannot start until it finishes or is abandoned with
     /// [`Stage1CopyExecutor::reset_batched`].
     BatchedCopyInFlight { step: CopyStep },
 }
@@ -583,13 +505,6 @@ impl fmt::Display for CopyError {
             } => write!(
                 f,
                 "copy batch total mismatch: final batch accounts for                  {applied_extents} of {expected_total_extents} extents"
-            ),
-            CopyError::DirtySetTooLarge {
-                dirty_extents,
-                cap,
-            } => write!(
-                f,
-                "dirty set too large for the one-call copy form:                  {dirty_extents} dirty extents, cap {cap}; use the batched                  copy form"
             ),
             CopyError::BatchedCopyInFlight { step } => {
                 write!(f, "batched copy already in flight: {step:?}")
@@ -920,197 +835,6 @@ impl Stage1CopyExecutor {
         }
     }
 
-    /// Read one copy step out of `source`: snapshot its generation and
-    /// collect exactly the extents dirtied since the copied generation.
-    ///
-    /// A duplicate step reads nothing and prepares an empty copy,
-    /// whatever the dirty set size: acknowledging it must not depend on
-    /// the source. A stale step (snapshot generation already older than
-    /// the copied generation) likewise prepares an empty copy without
-    /// reading payloads, as in the batched form, since applying it only
-    /// acknowledges. Any other step whose dirty set is above
-    /// [`MAX_ONE_CALL_EXTENTS`] is refused with
-    /// [`CopyError::DirtySetTooLarge`] before any payload is read; use
-    /// [`Self::prepare_batched`] for those. A read failure (for example
-    /// a corrupt dirty extent) is an error and prepares nothing, so the
-    /// target is never partially updated.
-    pub fn prepare<B: Backend>(
-        &self,
-        step: CopyStep,
-        source: &ExtentStore<B>,
-    ) -> Result<PreparedCopy, CopyError> {
-        if self.is_duplicate(step) {
-            return Ok(PreparedCopy {
-                step,
-                snapshot_generation: self.copied_generation,
-                dirty_extents: 0,
-                extent_size: source.extent_size(),
-                size: source.size(),
-                extents: Vec::new(),
-                duplicate: true,
-            });
-        }
-        let snapshot_generation = source.generation();
-        if snapshot_generation < self.copied_generation {
-            // Stale: applying this copy only acknowledges, so carry no
-            // payloads (and read none), exactly as the batched form.
-            return Ok(PreparedCopy {
-                step,
-                snapshot_generation,
-                dirty_extents: source.dirty_since(snapshot_generation).len() as u64,
-                extent_size: source.extent_size(),
-                size: source.size(),
-                extents: Vec::new(),
-                duplicate: false,
-            });
-        }
-        let ids = source.dirty_since(self.copied_generation);
-        if ids.len() > MAX_ONE_CALL_EXTENTS {
-            return Err(CopyError::DirtySetTooLarge {
-                dirty_extents: ids.len(),
-                cap: MAX_ONE_CALL_EXTENTS,
-            });
-        }
-        let mut extents = Vec::with_capacity(ids.len());
-        for id in ids {
-            extents.push((id, source.read_extent(id)?));
-        }
-        // Extents dirtied after the snapshot are what a next round would
-        // still have to copy. In-process this is normally 0 (or a crashed
-        // write's intent entries above the generation); a caller shipping
-        // extents between Nodes calls `refresh_dirty_extents` when it
-        // reports, so writes during shipping count toward convergence.
-        let dirty_extents = source.dirty_since(snapshot_generation).len() as u64;
-        Ok(PreparedCopy {
-            step,
-            snapshot_generation,
-            dirty_extents,
-            extent_size: source.extent_size(),
-            size: source.size(),
-            extents,
-            duplicate: false,
-        })
-    }
-
-    /// Install a prepared copy into `target` and report the planner event.
-    ///
-    /// Duplicate and stale steps acknowledge without touching the target,
-    /// even if the target has since become live, and a stale
-    /// acknowledgement does not mark the step completed while a batched
-    /// copy is in flight. Any other step refuses a
-    /// diverged target and an extent-size mismatch before installing, and
-    /// a failed install leaves the target and this executor unchanged.
-    pub fn apply<B: Backend>(
-        &mut self,
-        prepared: PreparedCopy,
-        target: &mut ExtentStore<B>,
-    ) -> Result<CopyOutcome, CopyError> {
-        let step = prepared.step;
-        if prepared.duplicate || self.is_duplicate(step) {
-            return Ok(self.acknowledge(step, prepared.dirty_extents, CopyDisposition::Duplicate));
-        }
-        if prepared.snapshot_generation < self.copied_generation {
-            // A newer snapshot already landed; this copy's extents are a
-            // subset of what the target holds. Mark the step completed so
-            // a redelivery dedupes, but never overwrite newer data. While
-            // a batched copy is in flight, marking could complete the
-            // very step still applying (a newer copy of this step, or a
-            // delta the final delta would dedupe), so its remaining
-            // batches would ack as duplicates and never install; leave
-            // completion state untouched then, and a redelivery after
-            // the in-flight copy finishes marks it.
-            if self.in_flight.is_none() {
-                self.mark_completed(step);
-            }
-            return Ok(self.acknowledge(step, prepared.dirty_extents, CopyDisposition::Stale));
-        }
-        if let Some(in_flight) = self.in_flight {
-            // A batched step is part-applied to the target; a one-call
-            // copy interleaved with it could install over (or be
-            // overwritten by) its remaining batches.
-            return Err(CopyError::BatchedCopyInFlight {
-                step: in_flight.step,
-            });
-        }
-        if prepared.extent_size != target.extent_size() {
-            return Err(CopyError::ExtentSizeMismatch {
-                source: prepared.extent_size,
-                target: target.extent_size(),
-            });
-        }
-        if target.generation() != self.copied_generation {
-            return Err(CopyError::TargetDiverged {
-                copied_generation: self.copied_generation,
-                target_generation: target.generation(),
-            });
-        }
-        let copied_extents = prepared.extents.len();
-        target.install(
-            prepared.snapshot_generation,
-            prepared.size,
-            prepared.extents,
-        )?;
-        self.copied_generation = prepared.snapshot_generation;
-        self.mark_completed(step);
-        Ok(CopyOutcome {
-            event: step.event(prepared.dirty_extents),
-            copied_generation: self.copied_generation,
-            copied_extents,
-            disposition: CopyDisposition::Applied,
-        })
-    }
-
-    /// [`Self::apply`], plus measurement: when the copy is a pre-copy
-    /// round that actually applies, record it into the attached tracker
-    /// (if any) with the round's logical start/finish in milliseconds.
-    /// `started_ms` is when the round began (before `prepare`/shipping)
-    /// and `finished_ms` when it landed, so the sample's duration covers
-    /// the whole round. Failed, duplicate, and stale applies and the
-    /// final delta record nothing (see the module docs).
-    pub fn apply_timed<B: Backend>(
-        &mut self,
-        prepared: PreparedCopy,
-        target: &mut ExtentStore<B>,
-        started_ms: u64,
-        finished_ms: u64,
-    ) -> Result<CopyOutcome, CopyError> {
-        let extent_size = prepared.extent_size;
-        let outcome = self.apply(prepared, target)?;
-        self.record_completed_round(&outcome, extent_size, started_ms, finished_ms);
-        Ok(outcome)
-    }
-
-    /// Execute one planner copy command against `source` and `target` in
-    /// this process: [`Self::prepare`] then [`Self::apply`]. Non-copy
-    /// commands are [`CopyError::UnsupportedCommand`].
-    pub fn execute<S: Backend, T: Backend>(
-        &mut self,
-        command: Stage1Command,
-        source: &ExtentStore<S>,
-        target: &mut ExtentStore<T>,
-    ) -> Result<CopyOutcome, CopyError> {
-        let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
-        let prepared = self.prepare(step, source)?;
-        self.apply(prepared, target)
-    }
-
-    /// [`Self::execute`], plus measurement: a pre-copy round that
-    /// actually applies is recorded into the attached tracker (if any)
-    /// with the caller-supplied logical round times, exactly as in
-    /// [`Self::apply_timed`].
-    pub fn execute_timed<S: Backend, T: Backend>(
-        &mut self,
-        command: Stage1Command,
-        source: &ExtentStore<S>,
-        target: &mut ExtentStore<T>,
-        started_ms: u64,
-        finished_ms: u64,
-    ) -> Result<CopyOutcome, CopyError> {
-        let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
-        let prepared = self.prepare(step, source)?;
-        self.apply_timed(prepared, target, started_ms, finished_ms)
-    }
-
     /// Prepare one copy step for batched shipping with the default batch
     /// bound ([`DEFAULT_BATCH_EXTENTS`]); see
     /// [`Self::prepare_batched_with_batch_size`].
@@ -1129,9 +853,9 @@ impl Stage1CopyExecutor {
     ///
     /// Every dirty extent is read and discarded here first, so a corrupt
     /// source extent fails preparation before any batch is handed out
-    /// and before the target is touched, preserving the one-call path's
-    /// all-or-nothing failure point; payloads are then re-read batch by
-    /// batch, so at most one batch is materialised at a time.
+    /// and before the target is touched, keeping an all-or-nothing
+    /// failure point; payloads are then re-read batch by batch, so at
+    /// most one batch is materialised at a time.
     ///
     /// A duplicate step, and a step whose snapshot generation is already
     /// older than the copied generation, prepare to a single empty batch
@@ -1207,9 +931,8 @@ impl Stage1CopyExecutor {
     /// is [`CopyError::BatchGeometryMismatch`], a skipped index is
     /// [`CopyError::BatchOutOfOrder`], and a re-delivered batch (index
     /// already applied, same geometry) is acknowledged without
-    /// re-copying. Duplicate
-    /// and stale steps acknowledge without touching the target, exactly
-    /// as in [`Self::apply`], and without clearing an in-flight batched
+    /// re-copying. Duplicate and stale steps acknowledge without
+    /// touching the target, and without clearing an in-flight batched
     /// copy or marking a step completed while one is in flight.
     ///
     /// Every batch of a live step re-checks the extent size and target
@@ -1415,9 +1138,9 @@ impl Stage1CopyExecutor {
     /// Execute one planner copy command against `source` and `target` in
     /// this process, pulling and applying batches of at most
     /// `batch_extents` payloads so peak payload memory is bounded by one
-    /// batch instead of the whole dirty set. Semantics match
-    /// [`Self::execute`]; on failure the in-flight batch position is
-    /// reset, so the step can be retried whole.
+    /// batch instead of the whole dirty set, however large it is. On
+    /// failure the in-flight batch position is reset, so the step can be
+    /// retried whole.
     pub fn execute_batched_with_batch_size<S: Backend, T: Backend>(
         &mut self,
         command: Stage1Command,
@@ -1535,6 +1258,43 @@ mod tests {
         ExtentStore::with_extent_size(MemBackend::new(), 8).unwrap()
     }
 
+    /// Ship a prepared batched copy to the target batch by batch and
+    /// return the step's planner-facing outcome.
+    fn apply_batched_copy(
+        executor: &mut Stage1CopyExecutor,
+        batched: &mut BatchedCopy,
+        source: &ExtentStore<MemBackend>,
+        target: &mut ExtentStore<MemBackend>,
+    ) -> CopyOutcome {
+        loop {
+            let batch = batched.next_batch(source).unwrap().unwrap();
+            if let Some(outcome) = executor.apply_batch(batch, target).unwrap().outcome() {
+                return *outcome;
+            }
+        }
+    }
+
+    /// [`apply_batched_copy`] through the timed entry point, with the
+    /// same round times on every batch.
+    fn apply_batched_copy_timed(
+        executor: &mut Stage1CopyExecutor,
+        batched: &mut BatchedCopy,
+        source: &ExtentStore<MemBackend>,
+        target: &mut ExtentStore<MemBackend>,
+        started_ms: u64,
+        finished_ms: u64,
+    ) -> CopyOutcome {
+        loop {
+            let batch = batched.next_batch(source).unwrap().unwrap();
+            let outcome = executor
+                .apply_batch_timed(batch, target, started_ms, finished_ms)
+                .unwrap();
+            if let Some(outcome) = outcome.outcome() {
+                return *outcome;
+            }
+        }
+    }
+
     #[test]
     fn copies_exactly_the_dirty_extents() {
         let mut source = store();
@@ -1549,7 +1309,7 @@ mod tests {
 
         let mut executor = Stage1CopyExecutor::new();
         let outcome = executor
-            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap();
         assert_eq!(
             outcome.event,
@@ -1568,7 +1328,7 @@ mod tests {
         // Next round copies only what was dirtied since generation 1.
         source.write(0, &[3; 8]).unwrap(); // extent 0, generation 2
         let outcome = executor
-            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
             .unwrap();
         assert_eq!(outcome.copied_extents, 1);
         assert_eq!(outcome.copied_generation, 2);
@@ -1585,11 +1345,11 @@ mod tests {
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         executor
-            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap();
         source.write(0, &[2; 8]).unwrap(); // final delta content
         let outcome = executor
-            .execute(Stage1Command::CopyFinalDelta, &source, &mut target)
+            .execute_batched(Stage1Command::CopyFinalDelta, &source, &mut target)
             .unwrap();
         assert_eq!(outcome.event, Stage1Event::FinalDeltaCopied);
         assert_eq!(target.read(0, 8).unwrap(), vec![2; 8]);
@@ -1606,7 +1366,9 @@ mod tests {
             // still a delayed duplicate.
             Stage1Command::CopyDelta { round: 2 },
         ] {
-            let outcome = executor.execute(command, &source, &mut target).unwrap();
+            let outcome = executor
+                .execute_batched(command, &source, &mut target)
+                .unwrap();
             assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
             assert_eq!(outcome.copied_extents, 0);
             assert_eq!(target.read(0, 8).unwrap(), vec![7; 8]);
@@ -1616,24 +1378,24 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_prepared_copy_applies_once() {
+    fn duplicate_batched_copy_applies_once() {
         let mut source = store();
         source.write(0, &[1; 8]).unwrap();
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         // The same step delivered twice before either applies.
-        let first = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+        let mut first = executor
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
-        let second = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+        let mut second = executor
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
         assert_eq!(
-            executor.apply(first, &mut target).unwrap().disposition,
+            apply_batched_copy(&mut executor, &mut first, &source, &mut target).disposition,
             CopyDisposition::Applied
         );
         target.write(0, &[7; 8]).unwrap(); // target moved on
-        let outcome = executor.apply(second, &mut target).unwrap();
+        let outcome = apply_batched_copy(&mut executor, &mut second, &source, &mut target);
         assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
         assert_eq!(target.read(0, 8).unwrap(), vec![7; 8]);
     }
@@ -1645,18 +1407,18 @@ mod tests {
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         // Round 1 is prepared at generation 1 but its delivery is delayed.
-        let stale = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+        let mut stale = executor
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
         source.write(0, &[2; 8]).unwrap(); // generation 2
         let outcome = executor
-            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
             .unwrap();
         assert_eq!(outcome.copied_generation, 2);
         assert_eq!(target.read(0, 8).unwrap(), vec![2; 8]);
 
         // The delayed round-1 copy lands now: ack, but no overwrite.
-        let outcome = executor.apply(stale, &mut target).unwrap();
+        let outcome = apply_batched_copy(&mut executor, &mut stale, &source, &mut target);
         assert_eq!(outcome.disposition, CopyDisposition::Stale);
         assert_eq!(outcome.copied_extents, 0);
         assert_eq!(outcome.copied_generation, 2);
@@ -1680,7 +1442,7 @@ mod tests {
         // Corrupt a dirty source extent: the copy must fail whole.
         source.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
         let err = executor
-            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap_err();
         assert_eq!(err, CopyError::Volume(VolumeError::Corrupt(ExtentId(1))));
         assert_eq!(target.generation(), 0);
@@ -1691,7 +1453,7 @@ mod tests {
         // round, and it applies.
         source.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
         let outcome = executor
-            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap();
         assert_eq!(outcome.disposition, CopyDisposition::Applied);
         assert_eq!(target.read(0, 16).unwrap(), vec![1; 16]);
@@ -1707,7 +1469,7 @@ mod tests {
         let mut diverged = store();
         diverged.write(0, &[7; 8]).unwrap();
         let err = executor
-            .execute(
+            .execute_batched(
                 Stage1Command::CopyDelta { round: 1 },
                 &source,
                 &mut diverged,
@@ -1725,7 +1487,7 @@ mod tests {
         // Different extent size: payloads cannot install as-is.
         let mut mismatched = ExtentStore::with_extent_size(MemBackend::new(), 16).unwrap();
         let err = executor
-            .execute(
+            .execute_batched(
                 Stage1Command::CopyDelta { round: 1 },
                 &source,
                 &mut mismatched,
@@ -1757,7 +1519,7 @@ mod tests {
         ] {
             assert_eq!(CopyStep::from_command(command), None);
             assert_eq!(
-                executor.execute(command, &source, &mut target),
+                executor.execute_batched(command, &source, &mut target),
                 Err(CopyError::UnsupportedCommand(command))
             );
         }
@@ -1770,12 +1532,12 @@ mod tests {
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         let mut prepared = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
         // Source keeps writing while the copy is in flight.
         source.write(8, &[2; 16]).unwrap(); // extents 1,2 at generation 2
         prepared.refresh_dirty_extents(&source);
-        let outcome = executor.apply(prepared, &mut target).unwrap();
+        let outcome = apply_batched_copy(&mut executor, &mut prepared, &source, &mut target);
         assert_eq!(
             outcome.event,
             Stage1Event::DeltaCopied {
@@ -1786,7 +1548,7 @@ mod tests {
         assert_eq!(outcome.copied_generation, 1);
         // The next round copies exactly those two extents.
         let outcome = executor
-            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
             .unwrap();
         assert_eq!(outcome.copied_extents, 2);
         assert_eq!(target.read(0, 24).unwrap(), source.read(0, 24).unwrap());
@@ -1803,7 +1565,9 @@ mod tests {
 
         // Round 1: executor event feeds the planner, which fences because
         // nothing was dirtied after the snapshot.
-        let outcome = executor.execute(commands[0], &source, &mut target).unwrap();
+        let outcome = executor
+            .execute_batched(commands[0], &source, &mut target)
+            .unwrap();
         let commands = planner.handle(outcome.event);
         assert_eq!(commands, vec![Stage1Command::FenceSource]);
 
@@ -1811,7 +1575,9 @@ mod tests {
         source.write(8, &[2; 8]).unwrap();
         let commands = planner.handle(Stage1Event::SourceFenced);
         assert_eq!(commands, vec![Stage1Command::CopyFinalDelta]);
-        let outcome = executor.execute(commands[0], &source, &mut target).unwrap();
+        let outcome = executor
+            .execute_batched(commands[0], &source, &mut target)
+            .unwrap();
         assert_eq!(outcome.copied_extents, 1); // only the re-dirtied extent
         assert_eq!(outcome.copied_generation, source.generation());
         let commands = planner.handle(outcome.event);
@@ -2069,8 +1835,8 @@ mod tests {
         );
         executor.apply_batch(first, &mut target).unwrap();
 
-        // While round 1 is in flight, another step's batch (and a
-        // one-call copy) cannot interleave with it.
+        // While round 1 is in flight, another step's batch (and an
+        // in-process batched copy) cannot interleave with it.
         source.write(40, &[9; 8]).unwrap();
         let mut other = executor
             .prepare_batched_with_batch_size(CopyStep::Delta { round: 2 }, &source, 2)
@@ -2083,7 +1849,7 @@ mod tests {
             })
         );
         assert_eq!(
-            executor.execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target),
+            executor.execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target),
             Err(CopyError::BatchedCopyInFlight {
                 step: CopyStep::Delta { round: 1 }
             })
@@ -2202,7 +1968,7 @@ mod tests {
             .unwrap();
         source.write(0, &[2; 8]).unwrap(); // generation 2
         executor
-            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
             .unwrap();
         assert_eq!(target.read(0, 8).unwrap(), vec![2; 8]);
 
@@ -2227,10 +1993,8 @@ mod tests {
         // stale copy mid-flight must acknowledge it without clearing the
         // in-flight position or marking the final delta completed, or the
         // live copy's remaining batches would dedupe as duplicates and
-        // their extents would never install. Both delivery forms of the
-        // stale copy (a batched batch and a one-call prepared copy) are
-        // exercised.
-        for batched_stale in [true, false] {
+        // their extents would never install.
+        {
             let mut source = store();
             source.write(0, &[1; 8]).unwrap(); // generation 1
             let mut target = store();
@@ -2239,12 +2003,11 @@ mod tests {
                 .prepare_batched_with_batch_size(CopyStep::FinalDelta, &source, 2)
                 .unwrap();
             let held_batch = held_batched.next_batch(&source).unwrap().unwrap();
-            let held_prepared = executor.prepare(CopyStep::FinalDelta, &source).unwrap();
 
             // Advance the copied generation past the held snapshot.
             source.write(0, &[2; 8]).unwrap(); // generation 2
             executor
-                .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+                .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
                 .unwrap();
             assert_eq!(executor.copied_generation(), 2);
 
@@ -2264,19 +2027,12 @@ mod tests {
             ));
 
             // The held stale copy lands now: ack stale, destroy nothing.
-            if batched_stale {
-                match executor.apply_batch(held_batch, &mut target).unwrap() {
-                    BatchOutcome::Stale(outcome) => {
-                        assert_eq!(outcome.copied_extents, 0);
-                        assert_eq!(outcome.copied_generation, 2);
-                    }
-                    other => panic!("unexpected batch outcome: {other:?}"),
+            match executor.apply_batch(held_batch, &mut target).unwrap() {
+                BatchOutcome::Stale(outcome) => {
+                    assert_eq!(outcome.copied_extents, 0);
+                    assert_eq!(outcome.copied_generation, 2);
                 }
-            } else {
-                let outcome = executor.apply(held_prepared, &mut target).unwrap();
-                assert_eq!(outcome.disposition, CopyDisposition::Stale);
-                assert_eq!(outcome.copied_extents, 0);
-                assert_eq!(outcome.copied_generation, 2);
+                other => panic!("unexpected batch outcome: {other:?}"),
             }
 
             // The live final delta still completes with every extent.
@@ -2391,95 +2147,46 @@ mod tests {
     }
 
     #[test]
-    fn one_call_prepare_at_the_cap_succeeds() {
-        let source = source_with_extents(MAX_ONE_CALL_EXTENTS);
-        let mut target = store();
-        let mut executor = Stage1CopyExecutor::new();
-        let prepared = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
-            .unwrap();
-        assert_eq!(prepared.copied_extents(), MAX_ONE_CALL_EXTENTS);
-        let outcome = executor.apply(prepared, &mut target).unwrap();
-        assert_eq!(outcome.disposition, CopyDisposition::Applied);
-        assert_eq!(outcome.copied_extents, MAX_ONE_CALL_EXTENTS);
-        let bytes = MAX_ONE_CALL_EXTENTS * 8;
-        assert_eq!(
-            target.read(0, bytes).unwrap(),
-            source.read(0, bytes).unwrap()
-        );
-    }
-
-    #[test]
-    fn one_call_prepare_above_the_cap_refuses_without_reading() {
-        let mut source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
-        // Corrupt a dirty extent: any payload read would fail with
-        // Corrupt, so getting DirtySetTooLarge proves nothing was read.
-        source.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
-        let mut target = store();
-        let mut executor = Stage1CopyExecutor::new();
-        let err = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            CopyError::DirtySetTooLarge {
-                dirty_extents: MAX_ONE_CALL_EXTENTS + 1,
-                cap: MAX_ONE_CALL_EXTENTS,
-            }
-        );
-        assert!(err.to_string().contains("batched"), "{err}");
-        // execute (prepare + apply) refuses the same way, and neither
-        // the target nor the executor moved, so the step is not
-        // completed and can still be copied batched once repaired.
-        assert_eq!(
-            executor
-                .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
-                .unwrap_err(),
-            err
-        );
-        assert_eq!(target.generation(), 0);
-        assert_eq!(executor.copied_generation(), 0);
-        source.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
-        let outcome = executor
-            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
-            .unwrap();
-        assert_eq!(outcome.copied_extents, MAX_ONE_CALL_EXTENTS + 1);
-    }
-
-    #[test]
-    fn duplicate_step_above_the_cap_still_acknowledges() {
-        let mut source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+    fn duplicate_step_with_large_dirty_set_still_acknowledges() {
+        // Larger than the removed one-call form's cap
+        // (4 * DEFAULT_BATCH_EXTENTS = 64 extents).
+        let n = DEFAULT_BATCH_EXTENTS * 4 + 1;
+        let mut source = source_with_extents(n);
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         executor
             .execute_batched(Stage1Command::CopyFinalDelta, &source, &mut target)
             .unwrap();
-        // Dirty a fresh above-cap set after the final delta: a delayed
+        // Dirty a fresh large set after the final delta: a delayed
         // duplicate must still ack without depending on the source.
-        for i in 0..=MAX_ONE_CALL_EXTENTS {
+        for i in 0..n {
             source.write((i * 8) as u64, &[0xAB; 8]).unwrap();
         }
-        let prepared = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+        let mut prepared = executor
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
-        assert_eq!(prepared.copied_extents(), 0);
-        let outcome = executor.apply(prepared, &mut target).unwrap();
+        assert_eq!(prepared.total_extents(), 0);
+        let outcome = apply_batched_copy(&mut executor, &mut prepared, &source, &mut target);
         assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
         assert_eq!(outcome.copied_extents, 0);
     }
 
     #[test]
-    fn batched_copy_above_the_cap_copies_every_extent() {
-        let source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+    fn batched_copy_larger_than_the_old_one_call_cap_copies_every_extent() {
+        // Larger than the removed one-call form's cap
+        // (4 * DEFAULT_BATCH_EXTENTS = 64 extents): the batched form
+        // copies it whole, one batch at a time.
+        let n = DEFAULT_BATCH_EXTENTS * 4 + 1;
+        let source = source_with_extents(n);
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         let outcome = executor
             .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap();
         assert_eq!(outcome.disposition, CopyDisposition::Applied);
-        assert_eq!(outcome.copied_extents, MAX_ONE_CALL_EXTENTS + 1);
+        assert_eq!(outcome.copied_extents, n);
         assert_eq!(outcome.copied_generation, source.generation());
-        let bytes = (MAX_ONE_CALL_EXTENTS + 1) * 8;
+        let bytes = n * 8;
         assert_eq!(
             target.read(0, bytes).unwrap(),
             source.read(0, bytes).unwrap()
@@ -2487,23 +2194,24 @@ mod tests {
     }
 
     #[test]
-    fn stale_step_above_the_cap_acknowledges_without_reading() {
+    fn stale_step_with_large_dirty_set_acknowledges_without_reading() {
         // Advance the copied generation past a second source's snapshot,
-        // whose dirty set is above the cap and corrupt: preparing the
-        // stale step must ack without reading or refusing on size.
-        let mut source = source_with_extents(MAX_ONE_CALL_EXTENTS + 1);
+        // whose dirty set is large and corrupt: preparing the stale step
+        // must ack without reading payloads.
+        let n = DEFAULT_BATCH_EXTENTS * 4 + 1;
+        let mut source = source_with_extents(n);
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
-        let newer = source_with_extents(MAX_ONE_CALL_EXTENTS + 2);
+        let newer = source_with_extents(n + 1);
         executor
             .execute_batched(Stage1Command::CopyDelta { round: 2 }, &newer, &mut target)
             .unwrap();
         source.backend_mut().blob_mut(ExtentId(0)).unwrap()[0] ^= 0xFF;
-        let prepared = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+        let mut prepared = executor
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
-        assert_eq!(prepared.copied_extents(), 0);
-        let outcome = executor.apply(prepared, &mut target).unwrap();
+        assert_eq!(prepared.total_extents(), 0);
+        let outcome = apply_batched_copy(&mut executor, &mut prepared, &source, &mut target);
         assert_eq!(outcome.disposition, CopyDisposition::Stale);
         assert_eq!(outcome.copied_extents, 0);
     }
@@ -2515,11 +2223,11 @@ mod tests {
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         executor
-            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap();
         source.write(0, &[2; 8]).unwrap(); // generation 2
         executor
-            .execute(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 2 }, &source, &mut target)
             .unwrap();
 
         // Deterministic: the same state snapshots to the same bytes.
@@ -2536,7 +2244,7 @@ mod tests {
         target.write(0, &[7; 8]).unwrap();
         for round in [1, 2] {
             let outcome = restarted
-                .execute(Stage1Command::CopyDelta { round }, &source, &mut target)
+                .execute_batched(Stage1Command::CopyDelta { round }, &source, &mut target)
                 .unwrap();
             assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
             assert_eq!(outcome.copied_extents, 0);
@@ -2550,7 +2258,7 @@ mod tests {
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         executor
-            .execute(Stage1Command::CopyFinalDelta, &source, &mut target)
+            .execute_batched(Stage1Command::CopyFinalDelta, &source, &mut target)
             .unwrap();
         let mut restarted = Stage1CopyExecutor::new();
         restarted.restore_state(&executor.snapshot_state()).unwrap();
@@ -2559,7 +2267,9 @@ mod tests {
             Stage1Command::CopyFinalDelta,
             Stage1Command::CopyDelta { round: 9 },
         ] {
-            let outcome = restarted.execute(command, &source, &mut target).unwrap();
+            let outcome = restarted
+                .execute_batched(command, &source, &mut target)
+                .unwrap();
             assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
             assert_eq!(target.read(0, 8).unwrap(), vec![7; 8]);
         }
@@ -2580,11 +2290,11 @@ mod tests {
         let mut target = store();
         let mut executor = Stage1CopyExecutor::new();
         executor
-            .execute(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
             .unwrap();
         source.write(0, &[2; 8]).unwrap();
         executor
-            .execute(Stage1Command::CopyDelta { round: 3 }, &source, &mut target)
+            .execute_batched(Stage1Command::CopyDelta { round: 3 }, &source, &mut target)
             .unwrap();
         let valid = executor.snapshot_state();
         let header = EXECUTOR_SNAPSHOT_HEADER_LEN;
@@ -2643,7 +2353,7 @@ mod tests {
         let mut victim_source = store();
         victim_source.write(0, &[1; 8]).unwrap();
         victim
-            .execute(
+            .execute_batched(
                 Stage1Command::CopyDelta { round: 1 },
                 &victim_source,
                 &mut victim_target,
@@ -2743,13 +2453,14 @@ mod tests {
         );
 
         let mut prepared = executor
-            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .prepare_batched(CopyStep::Delta { round: 1 }, &source)
             .unwrap();
         for i in 0..30 {
             source.write((i * 8) as u64, &[9; 8]).unwrap();
         }
         prepared.refresh_dirty_extents(&source);
-        let outcome = executor.apply_timed(prepared, &mut target, 0, 10).unwrap();
+        let outcome =
+            apply_batched_copy_timed(&mut executor, &mut prepared, &source, &mut target, 0, 10);
         assert_eq!(outcome.copied_extents, 60);
         assert_eq!(executor.tracker().unwrap().copy_rounds(), 1);
         // One round is below the tracker's minimum: still the default.
@@ -2759,13 +2470,14 @@ mod tests {
         );
 
         let mut prepared = executor
-            .prepare(CopyStep::Delta { round: 2 }, &source)
+            .prepare_batched(CopyStep::Delta { round: 2 }, &source)
             .unwrap();
         for i in 0..15 {
             source.write((i * 8) as u64, &[7; 8]).unwrap();
         }
         prepared.refresh_dirty_extents(&source);
-        let outcome = executor.apply_timed(prepared, &mut target, 10, 20).unwrap();
+        let outcome =
+            apply_batched_copy_timed(&mut executor, &mut prepared, &source, &mut target, 10, 20);
         assert_eq!(outcome.copied_extents, 30);
 
         // Copied 720 bytes and re-dirtied 360 bytes over 20 ms total.
@@ -2810,7 +2522,7 @@ mod tests {
         // A failed round records nothing.
         source.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
         assert!(executor
-            .execute_timed(
+            .execute_batched_timed(
                 Stage1Command::CopyDelta { round: 1 },
                 &source,
                 &mut target,
@@ -2824,7 +2536,7 @@ mod tests {
         // Zero and negative durations apply but record nothing (the
         // tracker's inherited rule).
         executor
-            .execute_timed(
+            .execute_batched_timed(
                 Stage1Command::CopyDelta { round: 1 },
                 &source,
                 &mut target,
@@ -2834,7 +2546,7 @@ mod tests {
             .unwrap();
         source.write(0, &[2; 8]).unwrap();
         executor
-            .execute_timed(
+            .execute_batched_timed(
                 Stage1Command::CopyDelta { round: 2 },
                 &source,
                 &mut target,
@@ -2846,7 +2558,7 @@ mod tests {
 
         // A duplicate acknowledgement and the final delta record nothing.
         let outcome = executor
-            .execute_timed(
+            .execute_batched_timed(
                 Stage1Command::CopyDelta { round: 2 },
                 &source,
                 &mut target,
@@ -2857,7 +2569,7 @@ mod tests {
         assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
         source.write(8, &[3; 8]).unwrap();
         executor
-            .execute_timed(
+            .execute_batched_timed(
                 Stage1Command::CopyFinalDelta,
                 &source,
                 &mut target,
