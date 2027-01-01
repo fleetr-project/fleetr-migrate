@@ -4,7 +4,8 @@
 //! (volume pre-copy with a fenced cutover) and 2 (readiness-linked move),
 //! the stage-1 copy executor adapter over fleetr-volume dirty tracking,
 //! the writer-epoch fencing gate that rejects stale-epoch writes after
-//! a fence, the measurement tracker that derives stage-1/stage-2 tuning from
+//! a fence, the durable file store that persists the executor's dedupe
+//! snapshot across restarts, the measurement tracker that derives stage-1/stage-2 tuning from
 //! observed copy rounds and connection lifetimes,
 //! plus the checkpoint/restore orchestration that composes pre-copy,
 //! checkpoint, transfer, restore, readiness-linked endpoint switch, and
@@ -13,6 +14,7 @@
 
 pub mod epoch;
 pub mod executor;
+pub mod executor_store;
 pub mod measurement;
 pub mod migration;
 pub mod orchestration;
@@ -22,6 +24,7 @@ pub use executor::{
     BatchOutcome, BatchedCopy, CopyBatch, CopyDisposition, CopyError, CopyOutcome, CopyStep,
     ExecutorSnapshotError, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS, MAX_EXECUTOR_SNAPSHOT_BYTES,
 };
+pub use executor_store::{ExecutorSnapshotStore, ExecutorStoreError};
 pub use measurement::{CopyRoundSample, MeasurementTracker};
 pub use migration::{
     AbortReason, Stage1Command, Stage1Config, Stage1Event, Stage1Measurements, Stage1Migration,

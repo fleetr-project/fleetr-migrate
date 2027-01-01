@@ -95,11 +95,13 @@
 //! delta (it is not a pre-copy round). The untimed entry points record
 //! nothing, since they carry no round times.
 //!
-//! shortcut: the snapshot bytes are not persisted anywhere yet; the
-//! controller/integration wiring must store them durably and restore
-//! them before handling copy commands after a restart, or dedupe still restarts empty (the
-//! target-divergence check still refuses to overwrite a target that
-//! has moved on).
+//! shortcut: the snapshot bytes now have a durable file store
+//! ([`crate::executor_store::ExecutorSnapshotStore`], fleetr-migrate#27),
+//! but no integration wiring picks a path or a save cadence yet, or
+//! restores before handling copy commands after a restart; until
+//! that wiring lands, dedupe still restarts empty in the deployed
+//! binary (the target-divergence check still refuses to overwrite a
+//! target that has moved on).
 
 use std::collections::BTreeSet;
 use std::fmt;
