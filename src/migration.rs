@@ -93,9 +93,10 @@ pub struct Stage1Config {
     cutover_threshold_extents: u64,
 }
 
-/// Caller-measured inputs for [`Stage1Config::from_measurements`]. There is
-/// no executor measuring these yet; whoever constructs this supplies the
-/// numbers (e.g. from a previous migration or a volume dirty-rate probe).
+/// Caller-measured inputs for [`Stage1Config::from_measurements`].
+/// [`crate::MeasurementTracker`] derives these from observed copy rounds;
+/// a caller may also construct them directly (e.g. from a volume
+/// dirty-rate probe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stage1Measurements {
     /// Dirty extents the first pre-copy round has to copy.
@@ -199,9 +200,11 @@ impl Stage1Config {
 
 impl Default for Stage1Config {
     fn default() -> Self {
-        // shortcut: fixed defaults (8 rounds, 16 extents) remain until a
-        // real executor measures dirty rates and extent sizes and feeds
-        // them to Stage1Config::from_measurements.
+        // Fixed defaults (8 rounds, 16 extents): the fallback when no
+        // measurement tracker has enough copy-round samples to derive
+        // tuning (see crate::measurement). shortcut: no agent/ctl wiring
+        // feeds a tracker from a real executor yet, so shipped callers
+        // still land here.
         Self::new(8, 16)
     }
 }
@@ -509,9 +512,11 @@ impl Stage2Config {
 
 impl Default for Stage2Config {
     fn default() -> Self {
-        // shortcut: fixed 30 s drain budget until a real executor
-        // measures Service/Ingress connection lifetimes and feeds them
-        // to Stage2Config::from_measurements.
+        // Fixed 30 s drain budget: the fallback when no measurement
+        // tracker has enough connection-lifetime samples to derive one
+        // (see crate::measurement). shortcut: no agent/ctl wiring feeds
+        // a tracker from a real executor yet, so shipped callers still
+        // land here.
         Self::new(30_000)
     }
 }
