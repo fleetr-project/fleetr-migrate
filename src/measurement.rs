@@ -105,11 +105,24 @@ impl MeasurementTracker {
         if sample.finished_ms <= sample.started_ms || sample.extent_size_bytes == 0 {
             return false;
         }
-        self.copy_rounds += 1;
-        self.total_copied_bytes += sample.copied_extents as u128 * sample.extent_size_bytes as u128;
-        self.total_dirty_bytes += sample.dirty_extents as u128 * sample.extent_size_bytes as u128;
-        self.total_dirty_extents += sample.dirty_extents as u128;
-        self.total_round_duration_ms += (sample.finished_ms - sample.started_ms) as u128;
+        // Saturating totals: each product fits in u128, but a running
+        // total of extreme caller-supplied samples does not. Saturating
+        // keeps the derived rates at their caps instead of panicking
+        // (debug) or wrapping to garbage (release), matching the
+        // overflow-proof `from_measurements` constructors this feeds.
+        self.copy_rounds = self.copy_rounds.saturating_add(1);
+        self.total_copied_bytes = self
+            .total_copied_bytes
+            .saturating_add(sample.copied_extents as u128 * sample.extent_size_bytes as u128);
+        self.total_dirty_bytes = self
+            .total_dirty_bytes
+            .saturating_add(sample.dirty_extents as u128 * sample.extent_size_bytes as u128);
+        self.total_dirty_extents = self
+            .total_dirty_extents
+            .saturating_add(sample.dirty_extents as u128);
+        self.total_round_duration_ms = self
+            .total_round_duration_ms
+            .saturating_add((sample.finished_ms - sample.started_ms) as u128);
         if self.first_copied_extents.is_none() {
             self.first_copied_extents = Some(sample.copied_extents);
         }
@@ -162,7 +175,7 @@ impl MeasurementTracker {
         if self.copy_rounds < Self::MIN_COPY_ROUNDS || self.total_round_duration_ms == 0 {
             return None;
         }
-        let rate = total_bytes * 1_000 / self.total_round_duration_ms;
+        let rate = total_bytes.saturating_mul(1_000) / self.total_round_duration_ms;
         Some(u64::try_from(rate).unwrap_or(u64::MAX))
     }
 
@@ -216,7 +229,11 @@ impl MeasurementTracker {
             // Smallest budget whose threshold covers the mean re-dirtying.
             // The +1 ms guards the flooring in from_measurements, so the
             // derived threshold really reaches mean_dirty_extents.
-            let needed_ms = mean_dirty_extents * extent * 1_000 / bandwidth as u128 + 1;
+            let needed_ms = mean_dirty_extents
+                .saturating_mul(extent)
+                .saturating_mul(1_000)
+                / bandwidth as u128
+                + 1;
             let cap_ms =
                 target_downtime_budget_ms as u128 * Self::MAX_DOWNTIME_BUDGET_MULTIPLIER as u128;
             u64::try_from(needed_ms.min(cap_ms)).unwrap_or(u64::MAX)
@@ -425,6 +442,34 @@ mod tests {
         tracker.reset();
         assert!(tracker.connection_lifetimes_ms().is_empty());
         assert_eq!(tracker.stage2_config(), Stage2Config::default());
+    }
+
+    #[test]
+    fn extreme_samples_saturate_instead_of_overflowing() {
+        // Two rounds whose byte products each nearly fill u128: plain
+        // `+=` on the running totals panics here in debug builds and
+        // wraps in release. The totals must saturate, and the derived
+        // configs must stay inside their documented caps.
+        let mut tracker = MeasurementTracker::new();
+        for i in 0..2 {
+            assert!(tracker.record_copy_round(round(u64::MAX, u64::MAX, u64::MAX, i, i + 1)));
+        }
+        for _ in 0..5 {
+            assert!(tracker.record_connection(0, u64::MAX));
+        }
+        assert_eq!(tracker.copy_bandwidth_bytes_per_sec(), Some(u64::MAX));
+        assert_eq!(tracker.dirty_bytes_per_sec(), Some(u64::MAX));
+        let measurements = tracker.stage1_measurements(100).unwrap();
+        assert_eq!(
+            measurements.downtime_budget_ms,
+            100 * MeasurementTracker::MAX_DOWNTIME_BUDGET_MULTIPLIER
+        );
+        // Deriving the configs themselves must not panic either.
+        let _ = tracker.stage1_config(100);
+        assert_eq!(
+            tracker.stage2_config().drain_timeout_ms(),
+            Stage2Config::MAX_DERIVED_DRAIN_TIMEOUT_MS
+        );
     }
 
     #[test]
