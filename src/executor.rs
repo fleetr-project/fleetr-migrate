@@ -87,6 +87,21 @@
 //! and the duplicate, stale-snapshot and target-divergence checks
 //! still guard every re-delivered batch.
 //!
+//! An executor may own a [`MeasurementTracker`] (see
+//! [`Stage1CopyExecutor::with_tracker`]): the timed entry points
+//! ([`Stage1CopyExecutor::execute_timed`],
+//! [`Stage1CopyExecutor::execute_batched_timed`],
+//! [`Stage1CopyExecutor::apply_timed`],
+//! [`Stage1CopyExecutor::apply_batch_timed`]) record one copy-round
+//! sample per completed pre-copy round from what the executor already
+//! observed, timed by caller-supplied logical milliseconds, so the
+//! derived next [`Stage1Config`](crate::Stage1Config) is reachable
+//! without the caller hand-recording rounds. Only a round that actually
+//! applied records: a failed, aborted (prepared or batched but never
+//! completed), duplicate, or stale step records nothing, and neither
+//! does the final delta (it is not a pre-copy round). The untimed entry
+//! points record nothing, since they carry no round times.
+//!
 //! shortcut: the one-call [`PreparedCopy`] form materialises every dirty
 //! extent payload in memory, so it is bounded by
 //! [`MAX_ONE_CALL_EXTENTS`] and refuses larger dirty sets with
@@ -104,7 +119,8 @@ use std::fmt;
 
 use fleetr_volume::extent::{Backend, Error as VolumeError, ExtentId, ExtentStore};
 
-use crate::migration::{Stage1Command, Stage1Event};
+use crate::measurement::{CopyRoundSample, MeasurementTracker};
+use crate::migration::{Stage1Command, Stage1Config, Stage1Event};
 
 /// One copy step of a stage-1 migration: a pre-copy round, or the final
 /// delta copied after the source writer is fenced.
@@ -690,11 +706,83 @@ pub struct Stage1CopyExecutor {
     completed_rounds: BTreeSet<u32>,
     final_delta_done: bool,
     in_flight: Option<InFlightBatch>,
+    tracker: Option<MeasurementTracker>,
 }
 
 impl Stage1CopyExecutor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An executor that feeds `tracker` one copy-round sample per
+    /// completed pre-copy round driven through a timed entry point
+    /// (see the module docs for the exact recording rule). Carry the
+    /// tracker across migrations with [`Self::take_tracker`] so samples
+    /// accumulate per Pod instead of restarting with each executor.
+    pub fn with_tracker(tracker: MeasurementTracker) -> Self {
+        Self {
+            tracker: Some(tracker),
+            ..Self::default()
+        }
+    }
+
+    /// The attached measurement tracker, if any.
+    pub fn tracker(&self) -> Option<&MeasurementTracker> {
+        self.tracker.as_ref()
+    }
+
+    /// The attached measurement tracker, mutably (for example to record
+    /// connection lifetimes or reset stale samples).
+    pub fn tracker_mut(&mut self) -> Option<&mut MeasurementTracker> {
+        self.tracker.as_mut()
+    }
+
+    /// Detach and return the measurement tracker, if any, leaving this
+    /// executor untracked. Hand it to the next migration's executor via
+    /// [`Self::with_tracker`].
+    pub fn take_tracker(&mut self) -> Option<MeasurementTracker> {
+        self.tracker.take()
+    }
+
+    /// Stage-1 config for the next migration derived from the attached
+    /// tracker's samples (exactly the fixed default until enough rounds
+    /// are recorded), or `None` when no tracker is attached.
+    pub fn next_stage1_config(&self, target_downtime_budget_ms: u64) -> Option<Stage1Config> {
+        self.tracker
+            .as_ref()
+            .map(|tracker| tracker.stage1_config(target_downtime_budget_ms))
+    }
+
+    /// Record one completed pre-copy round into the attached tracker.
+    /// The rule, exactly: only an `Applied` pre-copy round records, with
+    /// the extents it installed, the re-dirtied count its planner event
+    /// reported, the copy's extent size, and the caller's logical round
+    /// times. Duplicate and stale acknowledgements installed nothing and
+    /// the final delta is not a pre-copy round, so neither records; a
+    /// failed or aborted round never reaches this point. A zero or
+    /// negative duration is rejected by the tracker itself.
+    fn record_completed_round(
+        &mut self,
+        outcome: &CopyOutcome,
+        extent_size: u32,
+        started_ms: u64,
+        finished_ms: u64,
+    ) {
+        if outcome.disposition != CopyDisposition::Applied {
+            return;
+        }
+        let Stage1Event::DeltaCopied { dirty_extents, .. } = outcome.event else {
+            return;
+        };
+        if let Some(tracker) = &mut self.tracker {
+            tracker.record_copy_round(CopyRoundSample {
+                copied_extents: outcome.copied_extents as u64,
+                dirty_extents,
+                extent_size_bytes: extent_size as u64,
+                started_ms,
+                finished_ms,
+            });
+        }
     }
 
     /// Generation the target copy is at (0 before any copy applies).
@@ -707,6 +795,10 @@ impl Stage1CopyExecutor {
     /// snapshot format. Deterministic: the same state always snapshots
     /// to the same bytes (completed rounds are written in increasing
     /// order), and restoring then re-snapshotting is byte-identical.
+    ///
+    /// An attached measurement tracker is not included either, and
+    /// [`Self::restore_state`] leaves it untouched: samples are tuning
+    /// history the caller carries across migrations, not dedupe state.
     ///
     /// An in-flight batched copy is not included: after a restore the
     /// step restarts from its first batch rather than resuming
@@ -968,6 +1060,26 @@ impl Stage1CopyExecutor {
         })
     }
 
+    /// [`Self::apply`], plus measurement: when the copy is a pre-copy
+    /// round that actually applies, record it into the attached tracker
+    /// (if any) with the round's logical start/finish in milliseconds.
+    /// `started_ms` is when the round began (before `prepare`/shipping)
+    /// and `finished_ms` when it landed, so the sample's duration covers
+    /// the whole round. Failed, duplicate, and stale applies and the
+    /// final delta record nothing (see the module docs).
+    pub fn apply_timed<B: Backend>(
+        &mut self,
+        prepared: PreparedCopy,
+        target: &mut ExtentStore<B>,
+        started_ms: u64,
+        finished_ms: u64,
+    ) -> Result<CopyOutcome, CopyError> {
+        let extent_size = prepared.extent_size;
+        let outcome = self.apply(prepared, target)?;
+        self.record_completed_round(&outcome, extent_size, started_ms, finished_ms);
+        Ok(outcome)
+    }
+
     /// Execute one planner copy command against `source` and `target` in
     /// this process: [`Self::prepare`] then [`Self::apply`]. Non-copy
     /// commands are [`CopyError::UnsupportedCommand`].
@@ -980,6 +1092,23 @@ impl Stage1CopyExecutor {
         let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
         let prepared = self.prepare(step, source)?;
         self.apply(prepared, target)
+    }
+
+    /// [`Self::execute`], plus measurement: a pre-copy round that
+    /// actually applies is recorded into the attached tracker (if any)
+    /// with the caller-supplied logical round times, exactly as in
+    /// [`Self::apply_timed`].
+    pub fn execute_timed<S: Backend, T: Backend>(
+        &mut self,
+        command: Stage1Command,
+        source: &ExtentStore<S>,
+        target: &mut ExtentStore<T>,
+        started_ms: u64,
+        finished_ms: u64,
+    ) -> Result<CopyOutcome, CopyError> {
+        let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
+        let prepared = self.prepare(step, source)?;
+        self.apply_timed(prepared, target, started_ms, finished_ms)
     }
 
     /// Prepare one copy step for batched shipping with the default batch
@@ -1218,6 +1347,28 @@ impl Stage1CopyExecutor {
         }
     }
 
+    /// [`Self::apply_batch`], plus measurement: when the final batch
+    /// completes a pre-copy round, record the whole round (every batch's
+    /// extents, as the completed outcome reports) into the attached
+    /// tracker (if any) with the caller-supplied logical round times.
+    /// Intermediate, re-delivered, duplicate, and stale batches record
+    /// nothing, so the times only matter on the final batch; passing the
+    /// same round times on every batch is fine.
+    pub fn apply_batch_timed<B: Backend>(
+        &mut self,
+        batch: CopyBatch,
+        target: &mut ExtentStore<B>,
+        started_ms: u64,
+        finished_ms: u64,
+    ) -> Result<BatchOutcome, CopyError> {
+        let extent_size = batch.extent_size;
+        let outcome = self.apply_batch(batch, target)?;
+        if let BatchOutcome::Completed(completed) = &outcome {
+            self.record_completed_round(completed, extent_size, started_ms, finished_ms);
+        }
+        Ok(outcome)
+    }
+
     /// Abandon any in-flight batched copy step without completing it, so
     /// the step (or another) can be retried from its first batch.
     /// Payloads from batches already applied stay in the target, but the
@@ -1240,6 +1391,27 @@ impl Stage1CopyExecutor {
         self.execute_batched_with_batch_size(command, source, target, DEFAULT_BATCH_EXTENTS)
     }
 
+    /// [`Self::execute_batched`], plus measurement: a pre-copy round
+    /// that actually applies is recorded into the attached tracker (if
+    /// any) with the caller-supplied logical round times, exactly as in
+    /// [`Self::apply_batch_timed`].
+    pub fn execute_batched_timed<S: Backend, T: Backend>(
+        &mut self,
+        command: Stage1Command,
+        source: &ExtentStore<S>,
+        target: &mut ExtentStore<T>,
+        started_ms: u64,
+        finished_ms: u64,
+    ) -> Result<CopyOutcome, CopyError> {
+        self.execute_batched_inner(
+            command,
+            source,
+            target,
+            DEFAULT_BATCH_EXTENTS,
+            Some((started_ms, finished_ms)),
+        )
+    }
+
     /// Execute one planner copy command against `source` and `target` in
     /// this process, pulling and applying batches of at most
     /// `batch_extents` payloads so peak payload memory is bounded by one
@@ -1252,6 +1424,38 @@ impl Stage1CopyExecutor {
         source: &ExtentStore<S>,
         target: &mut ExtentStore<T>,
         batch_extents: usize,
+    ) -> Result<CopyOutcome, CopyError> {
+        self.execute_batched_inner(command, source, target, batch_extents, None)
+    }
+
+    /// [`Self::execute_batched_with_batch_size`], plus measurement with
+    /// the caller-supplied logical round times, as in
+    /// [`Self::execute_batched_timed`].
+    pub fn execute_batched_with_batch_size_timed<S: Backend, T: Backend>(
+        &mut self,
+        command: Stage1Command,
+        source: &ExtentStore<S>,
+        target: &mut ExtentStore<T>,
+        batch_extents: usize,
+        started_ms: u64,
+        finished_ms: u64,
+    ) -> Result<CopyOutcome, CopyError> {
+        self.execute_batched_inner(
+            command,
+            source,
+            target,
+            batch_extents,
+            Some((started_ms, finished_ms)),
+        )
+    }
+
+    fn execute_batched_inner<S: Backend, T: Backend>(
+        &mut self,
+        command: Stage1Command,
+        source: &ExtentStore<S>,
+        target: &mut ExtentStore<T>,
+        batch_extents: usize,
+        round_times_ms: Option<(u64, u64)>,
     ) -> Result<CopyOutcome, CopyError> {
         let step = CopyStep::from_command(command).ok_or(CopyError::UnsupportedCommand(command))?;
         let mut batched = self.prepare_batched_with_batch_size(step, source, batch_extents)?;
@@ -1272,7 +1476,10 @@ impl Stage1CopyExecutor {
                     return Err(e);
                 }
             };
-            match self.apply_batch(batch, target) {
+            // Untimed execution passes a zero duration, which the
+            // tracker rejects, so it records nothing.
+            let (started_ms, finished_ms) = round_times_ms.unwrap_or((0, 0));
+            match self.apply_batch_timed(batch, target, started_ms, finished_ms) {
                 Ok(outcome) => {
                     if let Some(outcome) = outcome.outcome() {
                         return Ok(*outcome);
@@ -1321,7 +1528,7 @@ impl Stage1CopyExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migration::{Stage1Config, Stage1Migration};
+    use crate::migration::{Stage1Config, Stage1Measurements, Stage1Migration};
     use fleetr_volume::extent::MemBackend;
 
     fn store() -> ExtentStore<MemBackend> {
@@ -2519,5 +2726,226 @@ mod tests {
                 got: 1
             })
         );
+    }
+
+    #[test]
+    fn timed_rounds_feed_the_tracker_and_derive_the_next_config() {
+        // Round 1 copies 60 extents of 8 bytes in 10 ms while the source
+        // re-dirties 30; round 2 copies those 30 in 10 ms while 15 are
+        // re-dirtied. No hand-recording: the timed applies feed the
+        // tracker from what the executor observed.
+        let mut source = source_with_extents(60);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::with_tracker(MeasurementTracker::new());
+        assert_eq!(
+            executor.next_stage1_config(100),
+            Some(Stage1Config::default())
+        );
+
+        let mut prepared = executor
+            .prepare(CopyStep::Delta { round: 1 }, &source)
+            .unwrap();
+        for i in 0..30 {
+            source.write((i * 8) as u64, &[9; 8]).unwrap();
+        }
+        prepared.refresh_dirty_extents(&source);
+        let outcome = executor.apply_timed(prepared, &mut target, 0, 10).unwrap();
+        assert_eq!(outcome.copied_extents, 60);
+        assert_eq!(executor.tracker().unwrap().copy_rounds(), 1);
+        // One round is below the tracker's minimum: still the default.
+        assert_eq!(
+            executor.next_stage1_config(100),
+            Some(Stage1Config::default())
+        );
+
+        let mut prepared = executor
+            .prepare(CopyStep::Delta { round: 2 }, &source)
+            .unwrap();
+        for i in 0..15 {
+            source.write((i * 8) as u64, &[7; 8]).unwrap();
+        }
+        prepared.refresh_dirty_extents(&source);
+        let outcome = executor.apply_timed(prepared, &mut target, 10, 20).unwrap();
+        assert_eq!(outcome.copied_extents, 30);
+
+        // Copied 720 bytes and re-dirtied 360 bytes over 20 ms total.
+        let tracker = executor.tracker().unwrap();
+        assert_eq!(tracker.copy_rounds(), 2);
+        assert_eq!(
+            tracker.stage1_measurements(100),
+            Some(Stage1Measurements {
+                initial_dirty_extents: 60,
+                dirty_bytes_per_sec: 18_000,
+                extent_size_bytes: 8,
+                copy_bandwidth_bytes_per_sec: 36_000,
+                downtime_budget_ms: 100,
+            })
+        );
+        // A fast link buys a far larger cutover threshold than the fixed
+        // default's 16 extents: floor(36_000 * 0.1 / 8) = 450.
+        let derived = executor.next_stage1_config(100).unwrap();
+        assert_eq!(derived.cutover_threshold_extents(), 450);
+        assert!(
+            derived.cutover_threshold_extents()
+                > Stage1Config::default().cutover_threshold_extents()
+        );
+        assert_eq!(derived.max_rounds(), 1);
+
+        // The tracker carries into the next migration's executor.
+        let carried = executor.take_tracker().unwrap();
+        assert!(executor.tracker().is_none());
+        assert_eq!(executor.next_stage1_config(100), None);
+        let next = Stage1CopyExecutor::with_tracker(carried);
+        assert_eq!(next.next_stage1_config(100), Some(derived));
+    }
+
+    #[test]
+    fn failed_duplicate_final_and_badly_timed_rounds_record_nothing() {
+        let mut source = store();
+        source.write(0, &[1; 16]).unwrap();
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::with_tracker(MeasurementTracker::new());
+        let rounds = |e: &Stage1CopyExecutor| e.tracker().unwrap().copy_rounds();
+
+        // A failed round records nothing.
+        source.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
+        assert!(executor
+            .execute_timed(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                0,
+                10
+            )
+            .is_err());
+        assert_eq!(rounds(&executor), 0);
+        source.backend_mut().blob_mut(ExtentId(1)).unwrap()[0] ^= 0xFF;
+
+        // Zero and negative durations apply but record nothing (the
+        // tracker's inherited rule).
+        executor
+            .execute_timed(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                100,
+                100,
+            )
+            .unwrap();
+        source.write(0, &[2; 8]).unwrap();
+        executor
+            .execute_timed(
+                Stage1Command::CopyDelta { round: 2 },
+                &source,
+                &mut target,
+                200,
+                100,
+            )
+            .unwrap();
+        assert_eq!(rounds(&executor), 0);
+
+        // A duplicate acknowledgement and the final delta record nothing.
+        let outcome = executor
+            .execute_timed(
+                Stage1Command::CopyDelta { round: 2 },
+                &source,
+                &mut target,
+                300,
+                400,
+            )
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
+        source.write(8, &[3; 8]).unwrap();
+        executor
+            .execute_timed(
+                Stage1Command::CopyFinalDelta,
+                &source,
+                &mut target,
+                400,
+                500,
+            )
+            .unwrap();
+        assert_eq!(rounds(&executor), 0);
+        assert_eq!(
+            executor.next_stage1_config(100),
+            Some(Stage1Config::default())
+        );
+    }
+
+    #[test]
+    fn aborted_batched_round_records_nothing_until_it_completes() {
+        let mut source = source_with_extents(5);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::with_tracker(MeasurementTracker::new());
+
+        // Apply one batch, then abort the round: no sample.
+        let mut batched = executor
+            .prepare_batched_with_batch_size(CopyStep::Delta { round: 1 }, &source, 2)
+            .unwrap();
+        let first = batched.next_batch(&source).unwrap().unwrap();
+        executor
+            .apply_batch_timed(first, &mut target, 0, 10)
+            .unwrap();
+        executor.reset_batched();
+        assert_eq!(executor.tracker().unwrap().copy_rounds(), 0);
+
+        // Retrying the whole round batched records exactly one sample
+        // covering all 5 extents, not one per batch.
+        let outcome = executor
+            .execute_batched_with_batch_size_timed(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                2,
+                10,
+                20,
+            )
+            .unwrap();
+        assert_eq!(outcome.copied_extents, 5);
+        assert_eq!(executor.tracker().unwrap().copy_rounds(), 1);
+
+        // A second batched round makes the rate observable: 10 extents
+        // of 8 bytes over 20 ms of round time is 4_000 bytes/s. A
+        // per-batch sample would count 6 rounds and a different rate.
+        for i in 0..5 {
+            source.write((i * 8) as u64, &[9; 8]).unwrap();
+        }
+        executor
+            .execute_batched_timed(
+                Stage1Command::CopyDelta { round: 2 },
+                &source,
+                &mut target,
+                20,
+                30,
+            )
+            .unwrap();
+        let tracker = executor.tracker().unwrap();
+        assert_eq!(tracker.copy_rounds(), 2);
+        assert_eq!(tracker.copy_bandwidth_bytes_per_sec(), Some(4_000));
+
+        // An untimed round records nothing even with a tracker attached,
+        // and restore leaves the tracker untouched.
+        let snapshot = executor.snapshot_state();
+        executor.restore_state(&snapshot).unwrap();
+        assert_eq!(executor.tracker().unwrap().copy_rounds(), 2);
+    }
+
+    #[test]
+    fn untracked_executor_timed_entry_points_still_copy() {
+        let source = source_with_extents(3);
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        let outcome = executor
+            .execute_batched_timed(
+                Stage1Command::CopyDelta { round: 1 },
+                &source,
+                &mut target,
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(outcome.copied_extents, 3);
+        assert!(executor.tracker().is_none());
+        assert_eq!(executor.next_stage1_config(100), None);
     }
 }
