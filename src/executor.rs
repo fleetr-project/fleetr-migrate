@@ -66,11 +66,14 @@
 //!   step completed, so the live copy's remaining batches still
 //!   install.
 //!
-//! Executor state (copied generation and completed steps) serializes
-//! to a versioned, deterministic snapshot
-//! ([`Stage1CopyExecutor::snapshot_state`]) and restores all-or-nothing
+//! Executor state (copied generation, completed steps, and the
+//! attached measurement tracker if any) serializes to a versioned,
+//! deterministic snapshot ([`Stage1CopyExecutor::snapshot_state`])
+//! and restores all-or-nothing
 //! ([`Stage1CopyExecutor::restore_state`]), so a restarted executor
-//! resumes dedupe instead of restarting it. An in-flight batched copy
+//! resumes dedupe and measurement tuning instead of restarting
+//! either. Format v1 snapshots, which predate the tracker section,
+//! still restore with no tracker. An in-flight batched copy
 //! is deliberately not snapshotted and does not survive a restore: the
 //! step restarts from its first batch. Resuming mid-step would trust
 //! that the target still holds the intermediate batches' payloads,
@@ -108,7 +111,7 @@ use std::fmt;
 
 use fleetr_volume::extent::{Backend, Error as VolumeError, ExtentId, ExtentStore};
 
-use crate::measurement::{CopyRoundSample, MeasurementTracker};
+use crate::measurement::{CopyRoundSample, MeasurementSnapshotError, MeasurementTracker};
 use crate::migration::{Stage1Command, Stage1Config, Stage1Event};
 
 /// One copy step of a stage-1 migration: a pre-copy round, or the final
@@ -534,14 +537,20 @@ pub const MAX_EXECUTOR_SNAPSHOT_BYTES: usize = 1024 * 1024;
 /// Magic header of an executor state snapshot: "FLCE" (fleetr copy
 /// executor).
 const EXECUTOR_SNAPSHOT_MAGIC: &[u8; 4] = b"FLCE";
-/// The only snapshot format version this build writes and reads.
-const EXECUTOR_SNAPSHOT_VERSION: u8 = 1;
+/// The snapshot format version this build writes. Restore also
+/// accepts version 1 (no tracker section; see
+/// [`Stage1CopyExecutor::restore_state`]).
+const EXECUTOR_SNAPSHOT_VERSION: u8 = 2;
 /// Header length: magic (4) + version (1) + flags (1) + copied
 /// generation (8, big-endian) + completed-round count (4, big-endian).
 const EXECUTOR_SNAPSHOT_HEADER_LEN: usize = 18;
-/// Flags bit: the final delta has completed. All other bits are
-/// reserved and must be zero in format v1.
+/// Flags bit: the final delta has completed.
 const EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE: u8 = 0b0000_0001;
+/// Flags bit (format v2 only): a measurement tracker snapshot section
+/// follows the completed-round entries. Clear means the snapshotted
+/// executor had no tracker attached, recorded explicitly so a restore
+/// never guesses. All other bits are reserved and must be zero.
+const EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT: u8 = 0b0000_0010;
 
 /// Why an executor state snapshot was rejected by
 /// [`Stage1CopyExecutor::restore_state`]. On any of these, the
@@ -568,6 +577,11 @@ pub enum ExecutorSnapshotError {
     /// duplicated, or out of increasing order; a snapshot this executor
     /// wrote never contains any of those.
     InvalidRound(u32),
+    /// The measurement tracker section (format v2) is corrupt or of a
+    /// version this build does not understand; the inner error says
+    /// which. The whole snapshot is rejected rather than restoring
+    /// dedupe state with a silently empty tracker.
+    InvalidTrackerSection(MeasurementSnapshotError),
 }
 
 impl fmt::Display for ExecutorSnapshotError {
@@ -595,6 +609,9 @@ impl fmt::Display for ExecutorSnapshotError {
             }
             ExecutorSnapshotError::InvalidRound(round) => {
                 write!(f, "executor snapshot has invalid completed round {round}")
+            }
+            ExecutorSnapshotError::InvalidTrackerSection(inner) => {
+                write!(f, "executor snapshot tracker section is invalid: {inner}")
             }
         }
     }
@@ -708,38 +725,56 @@ impl Stage1CopyExecutor {
     }
 
     /// Serialize the executor state (copied generation, completed
-    /// pre-copy rounds, final-delta completion) to the versioned
-    /// snapshot format. Deterministic: the same state always snapshots
-    /// to the same bytes (completed rounds are written in increasing
-    /// order), and restoring then re-snapshotting is byte-identical.
+    /// pre-copy rounds, final-delta completion, and the attached
+    /// measurement tracker if any) to the versioned snapshot format.
+    /// Deterministic: the same state always snapshots to the same
+    /// bytes (completed rounds are written in increasing order), and
+    /// restoring then re-snapshotting is byte-identical.
     ///
-    /// An attached measurement tracker is not included either, and
-    /// [`Self::restore_state`] leaves it untouched: samples are tuning
-    /// history the caller carries across migrations, not dedupe state.
+    /// The tracker travels with the dedupe state so a shell that
+    /// persists this snapshot across a restart keeps both: restoring
+    /// only the dedupe state would silently reset the measurement
+    /// tuning to the fixed [`Stage1Config`](crate::Stage1Config)
+    /// defaults. Absence is recorded explicitly (flags bit 1 clear),
+    /// so a restore can tell "no tracker was attached" apart from a
+    /// tracker that merely has no samples yet.
     ///
     /// An in-flight batched copy is not included: after a restore the
     /// step restarts from its first batch rather than resuming
     /// mid-step (see the module docs for why resuming is unsafe).
     ///
-    /// Format v1: magic `FLCE`, version byte, flags byte (bit 0: final
-    /// delta done; other bits reserved, zero), copied generation (u64
-    /// big-endian), completed-round count (u32 big-endian), then each
-    /// completed round as a u32 big-endian in strictly increasing
-    /// order.
+    /// Format v2: magic `FLCE`, version byte, flags byte (bit 0:
+    /// final delta done; bit 1: tracker section present; other bits
+    /// reserved, zero), copied generation (u64 big-endian),
+    /// completed-round count (u32 big-endian), each completed round
+    /// as a u32 big-endian in strictly increasing order, then — only
+    /// when bit 1 is set — the tracker section: its byte length (u32
+    /// big-endian) followed by the tracker's own snapshot bytes
+    /// ([`MeasurementTracker::snapshot_state`]).
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(EXECUTOR_SNAPSHOT_HEADER_LEN + self.completed_rounds.len() * 4);
+        let tracker_snapshot = self.tracker.as_ref().map(|t| t.snapshot_state());
+        let tracker_len = tracker_snapshot.as_ref().map_or(0, |bytes| 4 + bytes.len());
+        let mut out = Vec::with_capacity(
+            EXECUTOR_SNAPSHOT_HEADER_LEN + self.completed_rounds.len() * 4 + tracker_len,
+        );
         out.extend_from_slice(EXECUTOR_SNAPSHOT_MAGIC);
         out.push(EXECUTOR_SNAPSHOT_VERSION);
-        out.push(if self.final_delta_done {
-            EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE
-        } else {
-            0
-        });
+        let mut flags = 0;
+        if self.final_delta_done {
+            flags |= EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE;
+        }
+        if tracker_snapshot.is_some() {
+            flags |= EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT;
+        }
+        out.push(flags);
         out.extend_from_slice(&self.copied_generation.to_be_bytes());
         out.extend_from_slice(&(self.completed_rounds.len() as u32).to_be_bytes());
         for round in &self.completed_rounds {
             out.extend_from_slice(&round.to_be_bytes());
+        }
+        if let Some(bytes) = tracker_snapshot {
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(&bytes);
         }
         out
     }
@@ -756,11 +791,24 @@ impl Stage1CopyExecutor {
     /// with [`CopyError::BatchOutOfOrder`] expecting index 0, which
     /// prompts the caller to retry the whole step.
     ///
+    /// The snapshot is the whole state, tracker included: a format v2
+    /// snapshot with a tracker section attaches the restored tracker
+    /// (replacing any already attached), and one recording the
+    /// tracker's absence detaches it. Snapshots written by format v1
+    /// (which had no tracker section) still restore, with no tracker:
+    /// an upgrade must not lose dedupe state just because the old
+    /// build could not record tuning samples, and the next snapshot
+    /// this build writes is v2. A tracker section that is corrupt or
+    /// of an unknown version rejects the whole snapshot
+    /// ([`ExecutorSnapshotError::InvalidTrackerSection`]) rather than
+    /// restoring dedupe state with a silently empty tracker.
+    ///
     /// Restore is all-or-nothing: the snapshot is fully validated
     /// (magic, version, flags, exact length, strictly increasing
-    /// non-zero rounds, hard byte cap) before any state changes, so a
-    /// corrupt, truncated or oversized snapshot leaves this executor
-    /// unchanged and returns a typed [`ExecutorSnapshotError`].
+    /// non-zero rounds, tracker section, hard byte cap) before any
+    /// state changes, so a corrupt, truncated or oversized snapshot
+    /// leaves this executor unchanged and returns a typed
+    /// [`ExecutorSnapshotError`].
     pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), ExecutorSnapshotError> {
         if bytes.len() > MAX_EXECUTOR_SNAPSHOT_BYTES {
             return Err(ExecutorSnapshotError::TooLarge { len: bytes.len() });
@@ -778,19 +826,28 @@ impl Stage1CopyExecutor {
             return Err(ExecutorSnapshotError::BadMagic);
         }
         let version = bytes[4];
-        if version != EXECUTOR_SNAPSHOT_VERSION {
+        if version != 1 && version != EXECUTOR_SNAPSHOT_VERSION {
             return Err(ExecutorSnapshotError::UnsupportedVersion(version));
         }
         let flags = bytes[5];
-        if flags & !EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE != 0 {
+        // The tracker-present bit exists only in format v2; in a v1
+        // snapshot it is a reserved bit like any other.
+        let allowed_flags = if version == 1 {
+            EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE
+        } else {
+            EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE | EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT
+        };
+        if flags & !allowed_flags != 0 {
             return Err(ExecutorSnapshotError::InvalidFlags(flags));
         }
         let copied_generation = u64::from_be_bytes(bytes[6..14].try_into().expect("8 bytes"));
         let count = u32::from_be_bytes(bytes[14..18].try_into().expect("4 bytes")) as usize;
-        // The declared count must account for the input exactly; it is
-        // not trusted for allocation until the length check passes, so
-        // an oversized count fails here without allocating.
-        let Some(expected_len) = count
+        // The declared count must fit inside the input; it is not
+        // trusted for allocation until the length check passes, so an
+        // oversized count fails here without allocating. What follows
+        // the round entries (nothing, or the tracker section) must
+        // then account for the rest of the input exactly.
+        let Some(rounds_end) = count
             .checked_mul(4)
             .and_then(|entries| EXECUTOR_SNAPSHOT_HEADER_LEN.checked_add(entries))
         else {
@@ -798,17 +855,17 @@ impl Stage1CopyExecutor {
             // more entries than any capped input can hold.
             return Err(ExecutorSnapshotError::Truncated);
         };
-        if bytes.len() < expected_len {
+        if bytes.len() < rounds_end {
             return Err(ExecutorSnapshotError::Truncated);
-        }
-        if bytes.len() > expected_len {
-            return Err(ExecutorSnapshotError::TrailingBytes);
         }
         // Parse into fresh state first; assign only on full success so
         // a corrupt snapshot never partially applies.
         let mut completed_rounds = BTreeSet::new();
         let mut previous = 0u32;
-        for chunk in bytes[EXECUTOR_SNAPSHOT_HEADER_LEN..].as_chunks::<4>().0 {
+        for chunk in bytes[EXECUTOR_SNAPSHOT_HEADER_LEN..rounds_end]
+            .as_chunks::<4>()
+            .0
+        {
             let round = u32::from_be_bytes(*chunk);
             // Planner rounds start at 1 and the writer emits them in
             // strictly increasing (set) order, so round 0, a duplicate
@@ -819,10 +876,37 @@ impl Stage1CopyExecutor {
             previous = round;
             completed_rounds.insert(round);
         }
+        let rest = &bytes[rounds_end..];
+        let tracker = if flags & EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT != 0 {
+            // Length-prefixed tracker snapshot; the declared length
+            // must account for the remaining input exactly, and the
+            // section itself must validate as a tracker snapshot.
+            if rest.len() < 4 {
+                return Err(ExecutorSnapshotError::Truncated);
+            }
+            let section_len = u32::from_be_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
+            if rest.len() - 4 < section_len {
+                return Err(ExecutorSnapshotError::Truncated);
+            }
+            if rest.len() - 4 > section_len {
+                return Err(ExecutorSnapshotError::TrailingBytes);
+            }
+            let mut tracker = MeasurementTracker::new();
+            tracker
+                .restore_state(&rest[4..4 + section_len])
+                .map_err(ExecutorSnapshotError::InvalidTrackerSection)?;
+            Some(tracker)
+        } else {
+            if !rest.is_empty() {
+                return Err(ExecutorSnapshotError::TrailingBytes);
+            }
+            None
+        };
         self.copied_generation = copied_generation;
         self.completed_rounds = completed_rounds;
         self.final_delta_done = flags & EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE != 0;
         self.in_flight = None;
+        self.tracker = tracker;
         Ok(())
     }
 
@@ -2366,6 +2450,211 @@ mod tests {
             assert_eq!(victim.restore_state(&bytes), Err(expected));
             assert_eq!(victim.snapshot_state(), before);
             assert_eq!(victim.copied_generation(), 1);
+        }
+    }
+
+    /// An executor with round 1 completed and a tracker holding two
+    /// recorded copy rounds and two connection lifetimes, so its
+    /// derived config differs from the fixed default.
+    fn executor_with_recorded_tracker() -> Stage1CopyExecutor {
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap();
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::with_tracker(MeasurementTracker::new());
+        executor
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        let tracker = executor.tracker_mut().unwrap();
+        assert!(tracker.record_copy_round(CopyRoundSample {
+            copied_extents: 60,
+            dirty_extents: 30,
+            extent_size_bytes: 8,
+            started_ms: 0,
+            finished_ms: 10,
+        }));
+        assert!(tracker.record_copy_round(CopyRoundSample {
+            copied_extents: 30,
+            dirty_extents: 15,
+            extent_size_bytes: 8,
+            started_ms: 10,
+            finished_ms: 20,
+        }));
+        assert!(tracker.record_connection(0, 5_000));
+        assert!(tracker.record_connection(1_000, 9_000));
+        executor
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_attached_tracker() {
+        let executor = executor_with_recorded_tracker();
+        let derived = executor.next_stage1_config(100).unwrap();
+        assert_ne!(derived, Stage1Config::default());
+        let snapshot = executor.snapshot_state();
+        assert_eq!(snapshot[4], EXECUTOR_SNAPSHOT_VERSION);
+        assert_ne!(snapshot[5] & EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT, 0);
+
+        // A restarted executor with no tracker of its own resumes both
+        // dedupe and tuning from the snapshot alone.
+        let mut restarted = Stage1CopyExecutor::new();
+        restarted.restore_state(&snapshot).unwrap();
+        assert_eq!(restarted.copied_generation(), 1);
+        let tracker = restarted.tracker().expect("tracker restored");
+        assert_eq!(tracker.copy_rounds(), 2);
+        assert_eq!(tracker.connection_lifetimes_ms(), &[5_000, 8_000]);
+        assert_eq!(restarted.next_stage1_config(100), Some(derived));
+        // Restoring then re-snapshotting is byte-identical.
+        assert_eq!(restarted.snapshot_state(), snapshot);
+
+        // The snapshot's tracker replaces one already attached rather
+        // than merging into it.
+        let mut restarted = Stage1CopyExecutor::with_tracker(MeasurementTracker::new());
+        restarted.restore_state(&snapshot).unwrap();
+        assert_eq!(restarted.tracker().unwrap().copy_rounds(), 2);
+        assert_eq!(restarted.snapshot_state(), snapshot);
+    }
+
+    #[test]
+    fn snapshot_records_tracker_absence_explicitly() {
+        // No tracker attached: the flag bit is clear and restoring
+        // detaches a tracker the target executor had, so absence is
+        // not mistaken for "keep whatever was there".
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap();
+        let mut target = store();
+        let mut executor = Stage1CopyExecutor::new();
+        executor
+            .execute_batched(Stage1Command::CopyDelta { round: 1 }, &source, &mut target)
+            .unwrap();
+        let snapshot = executor.snapshot_state();
+        assert_eq!(snapshot[5] & EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT, 0);
+
+        let mut restarted = executor_with_recorded_tracker();
+        restarted.restore_state(&snapshot).unwrap();
+        assert!(restarted.tracker().is_none());
+        assert_eq!(restarted.next_stage1_config(100), None);
+        assert_eq!(restarted.snapshot_state(), snapshot);
+
+        // An attached but empty tracker is a different state from no
+        // tracker, and the snapshot keeps them distinct.
+        let empty_tracker = Stage1CopyExecutor::with_tracker(MeasurementTracker::new());
+        let snapshot = empty_tracker.snapshot_state();
+        assert_ne!(snapshot[5] & EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT, 0);
+        let mut restarted = Stage1CopyExecutor::new();
+        restarted.restore_state(&snapshot).unwrap();
+        assert_eq!(restarted.tracker().unwrap().copy_rounds(), 0);
+        assert_eq!(restarted.snapshot_state(), snapshot);
+    }
+
+    #[test]
+    fn version1_snapshot_restores_with_no_tracker() {
+        // Hand-built format v1 bytes (no tracker section existed):
+        // final delta done, copied generation 7, rounds 1 and 3.
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"FLCE");
+        v1.push(1);
+        v1.push(EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE);
+        v1.extend_from_slice(&7u64.to_be_bytes());
+        v1.extend_from_slice(&2u32.to_be_bytes());
+        v1.extend_from_slice(&1u32.to_be_bytes());
+        v1.extend_from_slice(&3u32.to_be_bytes());
+
+        // An upgrade keeps the dedupe state; the tracker is absent,
+        // detaching any the target executor had.
+        let mut restarted = executor_with_recorded_tracker();
+        restarted.restore_state(&v1).unwrap();
+        assert_eq!(restarted.copied_generation(), 7);
+        assert!(restarted.tracker().is_none());
+        // The next snapshot is format v2 and round-trips.
+        let snapshot = restarted.snapshot_state();
+        assert_eq!(snapshot[4], EXECUTOR_SNAPSHOT_VERSION);
+        let mut again = Stage1CopyExecutor::new();
+        again.restore_state(&snapshot).unwrap();
+        assert_eq!(again.snapshot_state(), snapshot);
+
+        // Dedupe survived: after the final delta, any delta is a
+        // delayed duplicate.
+        let mut source = store();
+        source.write(0, &[1; 8]).unwrap();
+        let mut target = store();
+        let outcome = restarted
+            .execute_batched(Stage1Command::CopyDelta { round: 9 }, &source, &mut target)
+            .unwrap();
+        assert_eq!(outcome.disposition, CopyDisposition::Duplicate);
+
+        // The tracker-present bit is reserved in v1, not a section
+        // marker an old snapshot could carry.
+        let mut v1_with_tracker_bit = v1;
+        v1_with_tracker_bit[5] |= EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT;
+        assert_eq!(
+            Stage1CopyExecutor::new().restore_state(&v1_with_tracker_bit),
+            Err(ExecutorSnapshotError::InvalidFlags(
+                EXECUTOR_SNAPSHOT_FLAG_FINAL_DELTA_DONE | EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT
+            ))
+        );
+    }
+
+    #[test]
+    fn corrupt_tracker_section_is_rejected_without_mutating_state() {
+        let valid = executor_with_recorded_tracker().snapshot_state();
+        // One completed round precedes the tracker section.
+        let section = EXECUTOR_SNAPSHOT_HEADER_LEN + 4;
+        let section_len =
+            u32::from_be_bytes(valid[section..section + 4].try_into().unwrap()) as usize;
+        assert_eq!(valid.len(), section + 4 + section_len);
+
+        let mut bad_checksum = valid.clone();
+        *bad_checksum.last_mut().unwrap() ^= 0xFF;
+        let mut bad_tracker_version = valid.clone();
+        bad_tracker_version[section + 4 + 4] = 99;
+        let mut bad_tracker_magic = valid.clone();
+        bad_tracker_magic[section + 4] = b'X';
+        let mut length_too_long = valid.clone();
+        length_too_long[section..section + 4]
+            .copy_from_slice(&((section_len + 1) as u32).to_be_bytes());
+        let mut length_too_short = valid.clone();
+        length_too_short[section..section + 4]
+            .copy_from_slice(&((section_len - 1) as u32).to_be_bytes());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        // Tracker flag set on a snapshot with no section after the
+        // round entries.
+        let mut flag_without_section = Stage1CopyExecutor::new().snapshot_state();
+        flag_without_section[5] |= EXECUTOR_SNAPSHOT_FLAG_TRACKER_PRESENT;
+
+        let cases: Vec<(Vec<u8>, ExecutorSnapshotError)> = vec![
+            (
+                bad_checksum,
+                ExecutorSnapshotError::InvalidTrackerSection(MeasurementSnapshotError::BadChecksum),
+            ),
+            (
+                bad_tracker_version,
+                ExecutorSnapshotError::InvalidTrackerSection(
+                    MeasurementSnapshotError::UnsupportedVersion(99),
+                ),
+            ),
+            (
+                bad_tracker_magic,
+                ExecutorSnapshotError::InvalidTrackerSection(MeasurementSnapshotError::BadMagic),
+            ),
+            (length_too_long, ExecutorSnapshotError::Truncated),
+            (
+                valid[..valid.len() - 1].to_vec(),
+                ExecutorSnapshotError::Truncated,
+            ),
+            (flag_without_section, ExecutorSnapshotError::Truncated),
+            (length_too_short, ExecutorSnapshotError::TrailingBytes),
+            (trailing, ExecutorSnapshotError::TrailingBytes),
+        ];
+
+        // No rejected snapshot may disturb the victim's dedupe state
+        // or its tracker: a corrupt tracker section never restores
+        // dedupe with a silently empty tracker.
+        let mut victim = executor_with_recorded_tracker();
+        let before = victim.snapshot_state();
+        for (bytes, expected) in cases {
+            assert_eq!(victim.restore_state(&bytes), Err(expected));
+            assert_eq!(victim.snapshot_state(), before);
+            assert_eq!(victim.tracker().unwrap().copy_rounds(), 2);
         }
     }
 
