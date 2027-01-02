@@ -556,19 +556,36 @@ impl fmt::Display for MeasurementSnapshotError {
 impl std::error::Error for MeasurementSnapshotError {}
 
 /// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320), as in
-/// fleetr-volume's extent checksums.
-// shortcut: bitwise implementation, no lookup table; snapshots are at
-// most ~8 KiB and taken per restart, not per round.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
+/// fleetr-volume's extent checksums. Table-driven: the 256-entry
+/// lookup table is generated at compile time, so there is no build
+/// script and no dependency.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+};
+
+/// Feed `data` into a running (not yet final-xored) CRC register.
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(!0u32, data)
 }
 
 #[cfg(test)]
@@ -1007,5 +1024,78 @@ mod tests {
     #[test]
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"a"), 0xE8B7_BE43);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    /// Bitwise oracle: the pre-table implementation, kept only here.
+    fn crc32_bitwise(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32_table_entries_match_bitwise_generation() {
+        // Pinning the table itself: a wrong polynomial, a non-reflected
+        // generation, or an off-by-one in the const loop fails here
+        // even if a coincidental input still checksums correctly.
+        assert_eq!(CRC32_TABLE[0], 0x0000_0000);
+        assert_eq!(CRC32_TABLE[1], 0x7707_3096);
+        assert_eq!(CRC32_TABLE[255], 0x2D02_EF8D);
+        for (i, &entry) in CRC32_TABLE.iter().enumerate() {
+            // Independent bitwise generation of entry i.
+            let mut expected = i as u32;
+            for _ in 0..8 {
+                expected = if expected & 1 != 0 {
+                    (expected >> 1) ^ 0xEDB8_8320
+                } else {
+                    expected >> 1
+                };
+            }
+            assert_eq!(entry, expected, "entry {i}");
+        }
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_oracle_on_pseudo_random_buffers() {
+        // Deterministic xorshift64*; varied lengths including empty,
+        // single byte, table-boundary sizes, and snapshot-scale data.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+        };
+        for len in [
+            0usize, 1, 2, 3, 7, 8, 9, 31, 32, 33, 255, 256, 257, 1024, 8192,
+        ] {
+            let buf: Vec<u8> = (0..len).map(|_| next()).collect();
+            assert_eq!(crc32(&buf), crc32_bitwise(&buf), "len {len}");
+            // Chunked updates at several split points must agree with
+            // the one-shot result.
+            for split in [0, 1, len / 2, len.saturating_sub(1), len] {
+                let split = split.min(len);
+                let crc = crc32_update(!0u32, &buf[..split]);
+                let crc = crc32_update(crc, &buf[split..]);
+                assert_eq!(!crc, crc32_bitwise(&buf), "len {len} split {split}");
+            }
+        }
+        // All single bytes and all two-byte inputs with a fixed prefix.
+        for b in 0..=255u8 {
+            assert_eq!(crc32(&[b]), crc32_bitwise(&[b]));
+            assert_eq!(crc32(&[0xA5, b]), crc32_bitwise(&[0xA5, b]));
+        }
     }
 }
