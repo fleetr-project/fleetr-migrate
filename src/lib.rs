@@ -8,12 +8,14 @@
 //! snapshot across restarts, the measurement tracker that derives
 //! stage-1/stage-2 tuning from observed copy rounds and connection
 //! lifetimes, the durable file store that persists its snapshot
-//! across restarts,
+//! across restarts, the drain adapter that feeds stage-2 connection
+//! lifetimes into that tracker,
 //! plus the checkpoint/restore orchestration that composes pre-copy,
 //! checkpoint, transfer, restore, readiness-linked endpoint switch, and
 //! source teardown with rollback before cutover. See
 //! `docs/live-migration.md` for the design and failure semantics.
 
+pub mod drain;
 pub mod epoch;
 pub mod executor;
 pub mod executor_store;
@@ -22,6 +24,7 @@ pub mod measurement_store;
 pub mod migration;
 pub mod orchestration;
 
+pub use drain::{ConnectionClosed, ConnectionOpened, DrainTracker};
 pub use epoch::{EpochGateError, WriteRejection, WriterEpochGate, WriterEpochSnapshot};
 pub use executor::{
     BatchOutcome, BatchedCopy, CopyBatch, CopyDisposition, CopyError, CopyOutcome, CopyStep,

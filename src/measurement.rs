@@ -23,8 +23,9 @@
 //! ([`MeasurementTracker::snapshot_state`]) and restore
 //! all-or-nothing, so a shell that persists them keeps its tuning
 //! across an executor restart instead of falling back to the fixed
-//! defaults. Shell wiring that records and persists samples is not
-//! part of this module.
+//! defaults. The crate-side drain adapter ([`crate::drain`]) feeds
+//! connection lifetimes in; shell wiring that observes real
+//! connections and persists samples is not part of this module.
 //!
 //! Hypothesis (RULES.md #7): the minimum sample counts, the connection
 //! sample cap, and the downtime-budget raise below are unmeasured choices.
