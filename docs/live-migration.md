@@ -282,10 +282,13 @@ What that E2E does not prove, and what is still not wired:
   all in caller-supplied logical time, and derives
   `Stage1Config`/`Stage2Config` through the existing
   `from_measurements` constructors, falling back to the fixed defaults
-  exactly when samples are insufficient. What is still missing is the
-  wiring: no agent/ctl executor feeds a tracker from a running migration
-  yet, so shipped callers still use the fixed defaults (the two
-  `shortcut:` comments in `src/migration.rs` now record that gap).
+  exactly when samples are insufficient. The crate-side adapters exist
+  for both stages (the stage-1 executor's timed entry points and
+  `DrainTracker` in src/drain.rs for stage-2 connection lifetimes).
+  What is still missing is the shell wiring: no agent/ctl executor
+  drives them from a running migration yet, so shipped callers still
+  use the fixed defaults (the two `shortcut:` comments in
+  `src/migration.rs` now record that gap).
 
 Hypothesis: the command/event shapes above are sufficient for the
 agent/ctl wiring; verify by driving a real checkpoint/restore between

@@ -515,10 +515,10 @@ impl Default for Stage2Config {
     fn default() -> Self {
         // Fixed 30 s drain budget: the fallback when no measurement
         // tracker has enough connection-lifetime samples to derive one
-        // (see crate::measurement). shortcut: the executor feeds only
-        // copy-round samples; no agent/ctl wiring records connection
-        // lifetimes into a tracker yet, so shipped callers still land
-        // here.
+        // (see crate::measurement). shortcut: the crate-side drain
+        // adapter (crate::drain) records connection lifetimes into a
+        // tracker, but no agent/ctl shell wiring drives it from real
+        // connections yet, so shipped callers still land here.
         Self::new(30_000)
     }
 }
