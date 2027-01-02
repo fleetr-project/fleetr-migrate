@@ -25,7 +25,9 @@ pub use executor::{
     ExecutorSnapshotError, Stage1CopyExecutor, DEFAULT_BATCH_EXTENTS, MAX_EXECUTOR_SNAPSHOT_BYTES,
 };
 pub use executor_store::{ExecutorSnapshotStore, ExecutorStoreError};
-pub use measurement::{CopyRoundSample, MeasurementTracker};
+pub use measurement::{
+    CopyRoundSample, MeasurementSnapshotError, MeasurementTracker, MAX_MEASUREMENT_SNAPSHOT_BYTES,
+};
 pub use migration::{
     AbortReason, Stage1Command, Stage1Config, Stage1Event, Stage1Measurements, Stage1Migration,
     Stage2Command, Stage2Config, Stage2Event, Stage2Migration, Stage2State, Writer,
